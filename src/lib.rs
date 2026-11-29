@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 mod udfs;
 
+#[cfg(test)]
+mod incoming_tests;
+
 fn js_err(e: MinigrafError) -> Error {
     Error::new(Status::GenericFailure, e.to_string())
 }
@@ -824,6 +827,104 @@ impl TxOptions {
 /// An open transaction, `None` once finished.
 type TxSlot = Mutex<Option<minigraf::OwnedWriteTransaction>>;
 
+/// One incoming scalar Ref. Sources are canonical lowercase UUID strings.
+#[napi(object, object_from_js = false)]
+pub struct IncomingRef {
+    pub source: String,
+    pub attribute: String,
+}
+
+/// Complete discovery. Link order is unspecified.
+#[napi(object, object_from_js = false)]
+pub struct IncomingRefsComplete {
+    #[napi(ts_type = "'complete'")]
+    pub status: String,
+    pub links: Vec<IncomingRef>,
+    pub records_examined: f64,
+}
+
+/// Exhaustion contains no partial links. Retry or abandon the delete.
+#[napi(object, object_from_js = false)]
+pub struct IncomingRefsExhausted {
+    #[napi(ts_type = "'exhausted'")]
+    pub status: String,
+    #[napi(ts_type = "'links' | 'records'")]
+    pub budget: String,
+    pub records_examined: f64,
+}
+
+/// Unlike `to_limit`, this is an exact cap with no unlimited sentinel.
+fn incoming_budget(n: f64, what: &str) -> Result<usize> {
+    if !n.is_finite() || n.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER as f64).contains(&n) {
+        return Err(invalid(format!(
+            "{what} must be an integer in 0..=Number.MAX_SAFE_INTEGER"
+        )));
+    }
+    // The checked range fits in u64 exactly; try_from also checks 32-bit usize.
+    usize::try_from(n as u64).map_err(|_| invalid(format!("{what} exceeds the native usize range")))
+}
+
+fn incoming_number(value: &Unknown, what: &str) -> Result<f64> {
+    if value.get_type()? != ValueType::Number {
+        return Err(invalid(format!("{what} must be a number")));
+    }
+    // SAFETY: checked Number above. Do not coerce strings, objects or bigint.
+    unsafe { value.cast::<f64>() }
+}
+
+fn incoming_outcome(
+    outcome: minigraf::IncomingRefs,
+) -> Result<Either<IncomingRefsComplete, IncomingRefsExhausted>> {
+    let count = |n: usize| {
+        if n as u64 > MAX_SAFE_INTEGER as u64 {
+            Err(Error::new(
+                Status::GenericFailure,
+                "[INT-000] incoming-reference record count exceeds the JS range",
+            ))
+        } else {
+            Ok(n as f64)
+        }
+    };
+    match outcome {
+        minigraf::IncomingRefs::Complete {
+            links,
+            records_examined,
+        } => Ok(Either::A(IncomingRefsComplete {
+            status: "complete".into(),
+            links: links
+                .into_iter()
+                .map(|link| IncomingRef {
+                    source: link.source.to_string(),
+                    attribute: link.attribute,
+                })
+                .collect(),
+            records_examined: count(records_examined)?,
+        })),
+        minigraf::IncomingRefs::Exhausted {
+            budget,
+            records_examined,
+        } => Ok(Either::B(IncomingRefsExhausted {
+            status: "exhausted".into(),
+            budget: match budget {
+                minigraf::IncomingRefBudget::Links => "links",
+                minigraf::IncomingRefBudget::Records => "records",
+                _ => {
+                    return Err(Error::new(
+                        Status::GenericFailure,
+                        "[INT-000] unsupported incoming-reference budget",
+                    ));
+                }
+            }
+            .into(),
+            records_examined: count(records_examined)?,
+        })),
+        _ => Err(Error::new(
+            Status::GenericFailure,
+            "[INT-000] unsupported incoming-reference outcome",
+        )),
+    }
+}
+
 /// A write transaction from `MiniGrafDb.beginWrite`.
 ///
 /// `execute` runs one statement inside it: a `transact`/`retract` is staged
@@ -833,7 +934,7 @@ type TxSlot = Mutex<Option<minigraf::OwnedWriteTransaction>>;
 /// `commit()` applies everything as one transaction; `rollback()` discards it.
 ///
 /// After a commit (successful or not), a rollback, or the database's
-/// `close()`, it is finished: `execute` and `commit` throw API-018, and
+/// `close()`, it is finished: `execute`, `incomingRefs` and `commit` throw API-018, and
 /// `rollback` does nothing. JavaScript's collector may never free an
 /// abandoned one, which keeps the write lock: always end it, in a `finally`.
 #[napi]
@@ -850,6 +951,34 @@ impl WriteTransaction {
         let mut guard = self.lock()?;
         let tx = guard.as_mut().ok_or_else(tx_finished)?;
         Ok(query_result_to_json(tx.execute(&datalog).map_err(js_err)?))
+    }
+
+    /// Discover scalar Refs in the current write view, ignoring valid time.
+    /// Keywords, strings and refs inside sets are excluded. Both budgets must
+    /// be finite integer numbers in 0..=Number.MAX_SAFE_INTEGER, also fitting
+    /// native usize. Zero is a real cap; there is no unlimited sentinel.
+    /// Require complete before staging deletes; retry or abandon on exhausted.
+    /// Exhaustion does not undo earlier writes. Reentry throws INT-001, then
+    /// finished/closed throws API-018, before invalid arguments throw API-017.
+    #[napi]
+    pub fn incoming_refs(
+        &self,
+        #[napi(ts_arg_type = "string")] target: Unknown,
+        #[napi(ts_arg_type = "number")] max_links: Unknown,
+        #[napi(ts_arg_type = "number")] max_records: Unknown,
+    ) -> Result<Either<IncomingRefsComplete, IncomingRefsExhausted>> {
+        self.incoming_refs_with(|| {
+            if target.get_type()? != ValueType::String {
+                return Err(invalid("target must be a UUID string".into()));
+            }
+            // SAFETY: checked String above; conversion is deferred past lifecycle checks.
+            let target = unsafe { target.cast::<String>() }?;
+            Ok((
+                target,
+                incoming_number(&max_links, "maxLinks")?,
+                incoming_number(&max_records, "maxRecords")?,
+            ))
+        })
     }
 
     /// Commit every staged change as one transaction. A commit that throws
@@ -877,6 +1006,23 @@ impl WriteTransaction {
 }
 
 impl WriteTransaction {
+    /// Defer JS conversion so reentry and finished take precedence even over
+    /// wrong argument types. Rust tests exercise the same guarded core path.
+    fn incoming_refs_with(
+        &self,
+        arguments: impl FnOnce() -> Result<(String, f64, f64)>,
+    ) -> Result<Either<IncomingRefsComplete, IncomingRefsExhausted>> {
+        let mut guard = self.lock()?;
+        let tx = guard.as_mut().ok_or_else(tx_finished)?;
+        let (target, max_links, max_records) = arguments()?;
+        let target = parse_uuid(&target, "incoming-reference target")?;
+        let limits = minigraf::IncomingRefLimits::new(
+            incoming_budget(max_links, "maxLinks")?,
+            incoming_budget(max_records, "maxRecords")?,
+        );
+        incoming_outcome(tx.incoming_refs(target, limits).map_err(js_err)?)
+    }
+
     /// The slot. Only the JavaScript thread calls in, so a slot already held
     /// means a user function called the transaction from inside one of its
     /// own statements, which would deadlock: refuse it instead.
