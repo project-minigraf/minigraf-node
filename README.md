@@ -219,7 +219,7 @@ db.execute('(query [:find (product ?a) :where [?e :age ?a]])')
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
 back (minigraf#824). First in the release built on core v3.0.0 (core commit
-`32d71ce0`).
+`353bd58be48dac043fa131305f620324eacbadff`).
 
 ```js
 const db = new MiniGrafDb('bank.graph')
@@ -245,7 +245,7 @@ try {
   There are no cursors or prepared queries inside a transaction.
 - `tx.commit()` applies everything as one transaction; a commit that throws rolls back.
   `tx.rollback()` discards it. Either way it is finished (`tx.isOpen` is false):
-  `execute` and `commit` then throw API-018, and `rollback` does nothing.
+  `execute`, `incomingRefs` and `commit` then throw API-018, and `rollback` does nothing.
 - Commit is always explicit, and the garbage collector may never free an abandoned
   transaction, which keeps the write lock: end every one, in a `finally`.
 - There is one JavaScript thread, so while a transaction is open every other call on
@@ -255,6 +255,58 @@ try {
   transaction itself.
 - `db.close()` rolls back an open transaction and finishes it (API-018 afterwards).
 - Rules registered inside a transaction stay registered after a rollback.
+
+### Incoming references
+
+`tx.incomingRefs(target, maxLinks, maxRecords)` synchronously returns a plain object
+with a TypeScript discriminated union (`IncomingRefs`). `target` is a UUID string.
+Both budgets are required finite integer numbers from `0` through
+`Number.MAX_SAFE_INTEGER` (and must fit native `usize`: at most `4294967295` on a
+32-bit target). `-0` is zero; zero is a real limit. There is no unlimited sentinel,
+including at `Number.MAX_SAFE_INTEGER`, and non-numbers are never coerced.
+
+- `{ status: 'complete', links: [{ source, attribute }, ...], recordsExamined }`
+  contains every distinct source/attribute pair. Sources are canonical lowercase
+  UUID strings and link order is unspecified. An unknown target completes with
+  empty links and zero records, even with both budgets zero.
+- `{ status: 'exhausted', budget: 'links' | 'records', recordsExamined }` has **no
+  `links` property**. `maxLinks` caps distinct links; `maxRecords` caps examined fact
+  versions, including retractions, superseded versions and lookahead.
+  `recordsExamined` never exceeds `maxRecords`.
+
+The lookup reads the current write view, including earlier staged writes and
+retractions. Only stored scalar **Ref** values count: Keywords (even when resolving
+to the same UUID), UUID-looking strings, refs inside sets and derived facts are
+excluded. Valid time is ignored, including future and expired assertions.
+The lookup stages nothing, takes no transaction number and writes no WAL entry.
+
+**Require complete before deleting; retry or abandon on exhausted.** Perform
+discovery before staging deletes. Exhaustion does not undo earlier staged writes;
+complete, exhausted and invalid-argument calls leave the transaction usable.
+
+```js
+const tx = db.beginWrite()
+try {
+  const target = '82958a33-8334-5ef8-ae38-de39ce3fab69'
+  let incoming = tx.incomingRefs(target, 100, 1000)
+  if (incoming.status === 'exhausted') {
+    incoming = tx.incomingRefs(target, 1000, 10000) // retry before staging deletes
+  }
+  if (incoming.status === 'complete') {
+    for (const { source, attribute } of incoming.links) {
+      tx.execute(`(retract [[#uuid "${source}" ${attribute} #uuid "${target}"]])`)
+    }
+    tx.commit()
+  } // otherwise abandon; finally rolls back
+} finally {
+  tx.rollback()
+}
+```
+
+Invalid UUIDs or budgets throw `[API-017]`. Finished transactions, including after
+`db.close()`, throw `[API-018]` before checking arguments. A callback from one of
+this transaction's own statements throws `[INT-001]` first, even with invalid
+arguments. Core read and storage failures remain errors, never empty results.
 
 ## Building from source
 

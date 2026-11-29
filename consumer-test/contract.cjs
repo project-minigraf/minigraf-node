@@ -94,3 +94,57 @@ const txAgain = new MiniGrafDb(txFile)
 assert.deepEqual(names(txAgain.execute(QUERY)).sort(), ['Alice', 'Bob'], 'the commit survives reopen')
 txAgain.close()
 console.log('ok: write transactions commit, roll back and survive reopen')
+
+// minigraf#925: incoming references through the installed package.
+{
+  const target = '82958a33-8334-5ef8-ae38-de39ce3fab69'
+  const source = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const file = path.join(process.argv[2], 'incoming.graph')
+  const db = new MiniGrafDb(file)
+  let tx
+  let called = false
+  db.registerPredicate('incoming-reentry?', () => {
+    for (const args of [[target, 2, 100], ['invalid', -1, NaN], [{}, null, '1'], []]) {
+      assert.throws(() => tx.incomingRefs(...args), e => e.message.startsWith('[INT-001]'))
+    }
+    called = true
+    return true
+  })
+  tx = db.beginWrite()
+  assert.deepEqual(tx.incomingRefs(target, 0, 0), { status: 'complete', links: [], recordsExamined: 0 })
+  tx.execute(`(transact [[#uuid "${source}" :edge #uuid "${target}"]
+    [#uuid "${source}" :other #uuid "${target}"] [:alias :edge :target] [:a :name "A"]])`)
+  const complete = (transaction, attributes = [':edge', ':other']) => {
+    const result = transaction.incomingRefs(target.toUpperCase(), 2, 100)
+    assert.equal(result.status, 'complete')
+    assert.equal(Object.getPrototypeOf(result), Object.prototype)
+    assert.deepEqual(result.links.sort((a, b) => a.attribute.localeCompare(b.attribute)),
+      attributes.map(attribute => ({ source, attribute })))
+    assert.ok(Number.isSafeInteger(result.recordsExamined) && result.recordsExamined <= 100)
+  }
+  complete(tx)
+  for (const [links, records, budget, recordsExamined] of [[1, 100, 'links', 2], [2, 1, 'records', 1]]) {
+    const result = tx.incomingRefs(target, links, records)
+    assert.deepEqual(result, { status: 'exhausted', budget, recordsExamined })
+    assert.equal('links' in result, false)
+  }
+  complete(tx) // retry
+  tx.execute('(query [:find ?n :where [?e :name ?n] [(incoming-reentry? ?n)]])')
+  assert.equal(called, true)
+  assert.throws(() => tx.incomingRefs(target, '2', 100), e => e.message.startsWith('[API-017]'))
+  tx.commit()
+  assert.throws(() => tx.incomingRefs('invalid', -1, NaN), e => e.message.startsWith('[API-018]'))
+  db.close()
+  const reopened = new MiniGrafDb(file)
+  const staged = reopened.beginWrite()
+  complete(staged)
+  staged.execute(`(retract [[#uuid "${source}" :edge #uuid "${target}"]])`)
+  complete(staged, [':other'])
+  staged.rollback()
+  assert.throws(() => staged.incomingRefs('invalid', -1, NaN), e => e.message.startsWith('[API-018]'))
+  const restored = reopened.beginWrite()
+  complete(restored)
+  reopened.close()
+  assert.throws(() => restored.incomingRefs({}, null, '1'), e => e.message.startsWith('[API-018]'))
+  console.log('ok: incoming refs, exhaustion, retry, reentry, reopen and rollback')
+}

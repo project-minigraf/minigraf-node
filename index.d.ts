@@ -9,6 +9,7 @@ export declare class Cursor {
    * The next batch of at most `maxRows` rows (0 counts as 1), as a JSON
    * array of rows encoded like `execute()`'s `results`; `null` at the end
    * or after `close()`. A batch is never empty.
+   *
    * A user function that calls `nextBatch()` on the cursor reading the
    * batch it is called for fails its call.
    */
@@ -253,7 +254,7 @@ export declare class PreparedQuery {
  * `commit()` applies everything as one transaction; `rollback()` discards it.
  *
  * After a commit (successful or not), a rollback, or the database's
- * `close()`, it is finished: `execute` and `commit` throw API-018, and
+ * `close()`, it is finished: `execute`, `incomingRefs` and `commit` throw API-018, and
  * `rollback` does nothing. JavaScript's collector may never free an
  * abandoned one, which keeps the write lock: always end it, in a `finally`.
  */
@@ -263,6 +264,16 @@ export declare class WriteTransaction {
    * `MiniGrafDb.execute` returns for the same core result.
    */
   execute(datalog: string): string
+  /**
+   * Discover scalar Refs in the current write view, ignoring valid time.
+   * Keywords, strings and refs inside sets are excluded. Both budgets must
+   * be finite integer numbers in 0..=Number.MAX_SAFE_INTEGER, also fitting
+   * native usize. Zero is a real cap; there is no unlimited sentinel.
+   * Require complete before staging deletes; retry or abandon on exhausted.
+   * Exhaustion does not undo earlier writes. Reentry throws INT-001, then
+   * finished/closed throws API-018, before invalid arguments throw API-017.
+   */
+  incomingRefs(target: string, maxLinks: number, maxRecords: number): IncomingRefsComplete | IncomingRefsExhausted
   /**
    * Commit every staged change as one transaction. A commit that throws
    * rolls the transaction back; either way it is finished.
@@ -320,6 +331,26 @@ export interface FactRecord {
 export interface FactValue {
   type: 'string' | 'integer' | 'float' | 'boolean' | 'ref' | 'keyword' | 'null' | 'set'
   value?: string | number | bigint | boolean | Array<FactValue>
+}
+
+/** One incoming scalar Ref. Sources are canonical lowercase UUID strings. */
+export interface IncomingRef {
+  source: string
+  attribute: string
+}
+
+/** Complete discovery. Link order is unspecified. */
+export interface IncomingRefsComplete {
+  status: 'complete'
+  links: Array<IncomingRef>
+  recordsExamined: number
+}
+
+/** Exhaustion contains no partial links. Retry or abandon the delete. */
+export interface IncomingRefsExhausted {
+  status: 'exhausted'
+  budget: 'links' | 'records'
+  recordsExamined: number
 }
 
 /**

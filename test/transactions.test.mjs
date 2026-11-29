@@ -198,3 +198,115 @@ test('empty and query-only transactions take no transaction number', () => {
   tx.commit()
   assert.equal(db.currentTxCount(), before)
 })
+
+const TARGET = '82958a33-8334-5ef8-ae38-de39ce3fab69' // UUID of :target
+const SOURCE = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+const incomingSetup = `(transact [[#uuid "${SOURCE.toUpperCase()}" :edge #uuid "${TARGET}"]
+  [#uuid "${SOURCE}" :other #uuid "${TARGET}"] [:alias :edge :target]
+  [:text :edge "${TARGET}"] [:set :edge #{#uuid "${TARGET}"}]])`
+const incomingLinks = [':edge', ':other'].map(attribute => ({ source: SOURCE, attribute }))
+
+function completeIncoming (tx, expected = incomingLinks) {
+  const result = tx.incomingRefs(TARGET.toUpperCase(), 2, 100)
+  assert.equal(Object.getPrototypeOf(result), Object.prototype)
+  assert.deepEqual(Object.keys(result).sort(), ['links', 'recordsExamined', 'status'])
+  assert.equal(result.status, 'complete')
+  assert.deepEqual(result.links.sort((a, b) => a.attribute.localeCompare(b.attribute)), expected)
+  assert.ok(Number.isSafeInteger(result.recordsExamined) && result.recordsExamined <= 100)
+}
+
+test('incomingRefs: exact caps, typed outcomes, scalar refs only and retry', () => {
+  const db = MiniGrafDb.inMemory()
+  const tx = db.beginWrite()
+  assert.deepEqual(tx.incomingRefs(TARGET, -0, -0), { status: 'complete', links: [], recordsExamined: 0 })
+  tx.execute(incomingSetup)
+  completeIncoming(tx)
+  for (const [links, records, budget, recordsExamined] of [[1, 100, 'links', 2], [2, 1, 'records', 1], [0, 0, 'records', 0]]) {
+    const result = tx.incomingRefs(TARGET, links, records)
+    assert.equal(Object.getPrototypeOf(result), Object.prototype)
+    assert.deepEqual(result, { status: 'exhausted', budget, recordsExamined })
+    assert.equal('links' in result, false)
+  }
+  assert.equal(tx.incomingRefs(TARGET, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER).links.length, 2)
+  completeIncoming(tx)
+  tx.commit() // exhaustion did not discard staging
+  const before = db.currentTxCount()
+  const read = db.beginWrite()
+  completeIncoming(read)
+  read.commit()
+  assert.equal(db.currentTxCount(), before, 'discovery takes no transaction number')
+  db.close()
+})
+
+test('incomingRefs: strict arguments and lifecycle precedence', () => {
+  const db = MiniGrafDb.inMemory()
+  const tx = db.beginWrite()
+  const invalid = [-1, 0.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1,
+    2 ** 64, '1', null, undefined, true, 1n, {}, [], new Number(1), Symbol('budget'),
+    { valueOf () { throw new Error('must not coerce') } }]
+  for (const value of invalid) {
+    throwsCode(() => tx.incomingRefs(TARGET, value, 100), 'API-017')
+    throwsCode(() => tx.incomingRefs(TARGET, 2, value), 'API-017')
+  }
+  for (const target of ['invalid', null, 1, {}, Symbol('target')]) {
+    throwsCode(() => tx.incomingRefs(target, 2, 100), 'API-017')
+  }
+  throwsCode(() => tx.incomingRefs(TARGET), 'API-017', 'both budgets required')
+  assert.equal(tx.isOpen, true)
+  tx.execute(incomingSetup)
+  completeIncoming(tx)
+  tx.commit()
+  const rolledBack = db.beginWrite()
+  rolledBack.rollback()
+  const closed = db.beginWrite()
+  db.close()
+  for (const finished of [tx, rolledBack, closed]) {
+    throwsCode(() => finished.incomingRefs(TARGET, 2, 100), 'API-018')
+    throwsCode(() => finished.incomingRefs('invalid', -1, NaN), 'API-018')
+    throwsCode(() => finished.incomingRefs({}, Symbol('bad'), null), 'API-018')
+    throwsCode(() => finished.incomingRefs(), 'API-018')
+  }
+})
+
+test('incomingRefs: file commit, reopen, staged retraction and rollback', () => {
+  const dir = tmp()
+  const file = path.join(dir, 'incoming.graph')
+  const db = new MiniGrafDb(file)
+  const tx = db.beginWrite()
+  tx.execute(incomingSetup)
+  tx.commit()
+  db.close()
+  const again = new MiniGrafDb(file)
+  const read = again.beginWrite()
+  completeIncoming(read)
+  read.execute(`(retract [[#uuid "${SOURCE}" :edge #uuid "${TARGET}"]])`)
+  completeIncoming(read, incomingLinks.slice(1))
+  read.rollback()
+  const restored = again.beginWrite()
+  completeIncoming(restored)
+  restored.rollback()
+  again.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('incomingRefs: callback reentry precedes argument checks', () => {
+  const db = MiniGrafDb.inMemory()
+  let tx
+  let seen = 0
+  db.registerPredicate('incoming-reentry?', () => {
+    throwsCode(() => tx.incomingRefs(TARGET, 2, 100), 'INT-001')
+    throwsCode(() => tx.incomingRefs('invalid', -1, NaN), 'INT-001')
+    throwsCode(() => tx.incomingRefs({}, Symbol('bad'), null), 'INT-001')
+    throwsCode(() => tx.incomingRefs(), 'INT-001')
+    seen++
+    return true
+  })
+  tx = db.beginWrite()
+  tx.execute('(transact [[:a :name "A"]])')
+  tx.execute('(query [:find ?n :where [?e :name ?n] [(incoming-reentry? ?n)]])')
+  assert.equal(seen, 1)
+  tx.execute(incomingSetup)
+  completeIncoming(tx)
+  tx.commit()
+  db.close()
+})

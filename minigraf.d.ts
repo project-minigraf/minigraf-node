@@ -1,5 +1,8 @@
 export * from './index'
 
+/** Complete scalar Ref discovery, or exhaustion without partial links. */
+export type IncomingRefs = import('./index').IncomingRefsComplete | import('./index').IncomingRefsExhausted
+
 /** `validTo` of a fact that is valid forever. */
 export declare const VALID_TIME_FOREVER: bigint
 
