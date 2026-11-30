@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { MiniGrafDb, LogWriter, VALID_TIME_FOREVER, WAL_CHECKPOINT_NEVER } from '../minigraf.js'
 
 const QUERY = '(query [:find ?e ?n :where [?e :n ?n]])'
@@ -99,7 +99,9 @@ for (const [name, open] of [
 
 test('close() in a cursor callback releases its active batch and other streams', (t) => {
   const file = tmpDir(t)('callback.graph')
-  const entry = fileURLToPath(new URL('../minigraf.js', import.meta.url))
+  // Resolved like the static import, so the consumer test's rewrite to the
+  // installed package applies here too.
+  const entry = createRequire(import.meta.url).resolve('../minigraf.js')
   const child = spawnSync(process.execPath, ['-e', `
     const assert = require('node:assert/strict')
     const { MiniGrafDb } = require(${JSON.stringify(entry)})
