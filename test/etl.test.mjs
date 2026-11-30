@@ -4,6 +4,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { MiniGrafDb, LogWriter, VALID_TIME_FOREVER, WAL_CHECKPOINT_NEVER } from '../minigraf.js'
 
 const QUERY = '(query [:find ?e ?n :where [?e :n ?n]])'
@@ -63,6 +65,78 @@ test('cursor is fixed at open, closes, and rejects non-queries', () => {
   closed.close()
   assert.equal(closed.nextBatch(1), null)
   throwsCode(() => db.query('(transact [[:a :n 1]])'), 'API-012')
+})
+
+for (const [name, open] of [
+  ['cursor', db => db.query(QUERY)],
+  ['prepared cursor', db => db.prepare(QUERY).query()],
+  ['derived prepared cursor', db => db.prepare(QUERY).withMaxIterations(100).query()],
+  ['fact log', db => db.factLog()]
+]) {
+  test(`close() releases every ${name}, so the path reopens`, (t) => {
+    const file = tmpDir(t)('close.graph')
+    const db = MiniGrafDb.openWithOptions(file, {})
+    db.execute('(transact [[:a :n 1]])')
+    db.checkpoint()
+    const streams = [open(db), open(db)]
+    const closed = open(db)
+    closed.close()
+    db.close()
+    db.close()
+    const again = new MiniGrafDb(file)
+    try {
+      assert.deepEqual(JSON.parse(again.execute('(query [:find ?n :where [?e :n ?n]])')).results, [[1]])
+      for (const stream of [...streams, closed]) {
+        assert.equal(stream.nextBatch(1), null)
+        stream.close()
+        assert.equal(stream.nextBatch(1), null)
+      }
+    } finally {
+      again.close()
+    }
+  })
+}
+
+test('close() in a cursor callback releases its active batch and other streams', (t) => {
+  const file = tmpDir(t)('callback.graph')
+  const entry = fileURLToPath(new URL('../minigraf.js', import.meta.url))
+  const child = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict')
+    const { MiniGrafDb } = require(${JSON.stringify(entry)})
+    const file = ${JSON.stringify(file)}
+    for (const prepared of [false, true]) {
+      for (const fail of [false, true]) {
+        const db = new MiniGrafDb(file)
+        db.execute('(transact [[:a :n 1]])')
+        db.checkpoint()
+        const other = db.query('(query [:find ?n :where [?e :n ?n]])')
+        const log = db.factLog()
+        let calls = 0
+        let cursor
+        let batchesAfterClose
+        db.registerPredicate('close?', () => {
+          calls++
+          db.close()
+          db.close()
+          batchesAfterClose = [other.nextBatch(1), log.nextBatch(1), cursor.nextBatch(1)]
+          if (fail) throw new Error('after close')
+          return true
+        })
+        const query = '(query [:find ?n :where [?e :n ?n] [(close? ?n)]])'
+        cursor = prepared ? db.prepare(query).query() : db.query(query)
+        assert.equal(cursor.nextBatch(1), null)
+        assert.equal(calls, 1)
+        assert.deepEqual(batchesAfterClose, [null, null, null])
+        assert.equal(cursor.nextBatch(1), null)
+        assert.deepEqual(cursor.vars(), ['?n'])
+        const again = new MiniGrafDb(file)
+        assert.deepEqual(JSON.parse(again.execute('(query [:find ?n :where [?e :n ?n]])')).results, [[1]])
+        again.close()
+      }
+    }
+  `], { timeout: 10000, encoding: 'utf8' })
+  assert.ifError(child.error)
+  assert.equal(child.status, 0, child.stderr)
 })
 
 test('read-only open', (t) => {

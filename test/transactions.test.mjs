@@ -4,6 +4,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { MiniGrafDb, WriteTransaction } from '../minigraf.js'
 
 const NAMES = '(query [:find ?n :where [?e :person/name ?n]])'
@@ -162,6 +164,59 @@ test('close() rolls back an open transaction and finishes it', () => {
   assert.deepEqual(names(again.execute(NAMES)), ['Alice', 'Bob'])
   again.close()
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('close() inside a transaction statement refuses without releasing resources', (t) => {
+  const dir = tmp()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const entry = fileURLToPath(new URL('../minigraf.js', import.meta.url))
+  const child = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict')
+    const { MiniGrafDb } = require(${JSON.stringify(entry)})
+    const file = ${JSON.stringify(path.join(dir, 'g.graph'))}
+    const db = new MiniGrafDb(file)
+    const query = '(query [:find ?n :where [?e :n ?n]])'
+    db.execute('(transact [[:a :n 1]])')
+    db.checkpoint()
+    const cursor = db.query(query)
+    const log = db.factLog()
+    const prepared = db.prepare(query)
+    let calls = 0
+    db.registerPredicate('close?', () => {
+      calls++
+      assert.throws(() => db.close(), /\\[INT-001\\]/)
+      return true
+    })
+    db.registerPredicate('uncaught-close?', () => { db.close(); return true })
+    const tx = db.beginWrite()
+    tx.execute('(transact [[:b :n 2]])')
+    const result = tx.execute('(query [:find ?n :where [?e :n ?n] [(close? ?n)]])')
+    assert.deepEqual(JSON.parse(result).results.sort((a, b) => a[0] - b[0]), [[1], [2]])
+    assert.equal(calls, 2)
+    assert.throws(() => tx.execute('(query [:find ?n :where [?e :n ?n] [(uncaught-close? ?n)]])'),
+      e => e.message.startsWith('[QRY-014]') && e.message.includes('already in progress'))
+    assert.equal(tx.isOpen, true)
+    assert.deepEqual(JSON.parse(cursor.nextBatch(1)), [[1]])
+    assert.deepEqual(log.nextBatch(1).map(r => r.value), [{ type: 'integer', value: 1n }])
+    tx.commit()
+    assert.deepEqual(JSON.parse(prepared.execute()).results.sort((a, b) => a[0] - b[0]), [[1], [2]])
+    const rolledBack = db.beginWrite()
+    rolledBack.execute('(transact [[:c :n 3]])')
+    rolledBack.execute('(query [:find ?n :where [?e :n ?n] [(close? ?n)]])')
+    db.close()
+    assert.equal(rolledBack.isOpen, false)
+    assert.throws(() => rolledBack.execute(query), /\\[API-018\\]/)
+    assert.throws(() => rolledBack.commit(), /\\[API-018\\]/)
+    rolledBack.rollback()
+    assert.equal(cursor.nextBatch(1), null)
+    assert.equal(log.nextBatch(1), null)
+    assert.throws(() => prepared.execute(), /\\[API-018\\]/)
+    const again = new MiniGrafDb(file)
+    assert.deepEqual(JSON.parse(again.execute(query)).results.sort((a, b) => a[0] - b[0]), [[1], [2]])
+    again.close()
+  `], { timeout: 10000, encoding: 'utf8' })
+  assert.ifError(child.error)
+  assert.equal(child.status, 0, child.stderr)
 })
 
 test('a user function sees staged values; a call back into the database is QRY-014', () => {
