@@ -58,8 +58,11 @@ handle survives until V8 garbage-collects it, which may be arbitrarily later or
 not at all before the process exits. Reopening before then throws
 `Database is already open in this process`.
 
-`close()` is idempotent; every other method throws once it has run. In-memory
-databases hold no file lock, so closing them is optional.
+`close()` is idempotent; every other database method throws after it succeeds.
+It also releases all cursors (including prepared-query cursors) and fact logs
+from the handle, so they do not prevent reopening the path. Their later
+`nextBatch()` calls return `null`, as after their own `close()`.
+In-memory databases hold no file lock, so closing them is optional.
 
 ## Open options, cursors, the fact log and the log writer
 
@@ -211,8 +214,12 @@ db.execute('(query [:find (product ?a) :where [?e :age ?a]])')
 - **Calling the database from a function.** A function may query the same database
   (`execute`, `query`, `prepare` and the prepared query's `execute`/`query`), write,
   checkpoint, register another function, or `close()` it. The query that called it does
-  not see a write it makes, and keeps running after a `close()`. A function that calls
-  `nextBatch()` on the cursor whose batch called it fails its call.
+  not see a write it makes. An `execute()` already running finishes after a successful
+  `close()`; a cursor reading a batch releases it when the batch returns and returns
+  `null`. The file can be reopened once that running call returns. Inside a write
+  transaction's statement, `close()` throws `INT-001` and leaves all resources open.
+  A function that calls `nextBatch()` on the cursor whose batch called it fails its
+  call unless the cursor has been closed.
 
 ## Write transactions
 
@@ -254,6 +261,10 @@ try {
   A user function its statements run gets INT-001 too, also when it calls the
   transaction itself.
 - `db.close()` rolls back an open transaction and finishes it (API-018 afterwards).
+  Called from a user function inside that transaction's running statement, it throws
+  INT-001 without closing the database, transaction, prepared queries, cursors or logs.
+  If the function does not catch it, the statement fails with QRY-014; the transaction
+  stays open. Close after the statement returns to roll it back and release resources.
 - Rules registered inside a transaction stay registered after a rollback.
 
 ### Incoming references

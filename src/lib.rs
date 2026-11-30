@@ -4,6 +4,7 @@ use napi::{JsValue, sys};
 use napi_derive::napi;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::{Rc, Weak as RcWeak};
 use std::sync::{Arc, Mutex, Weak};
 
 mod udfs;
@@ -450,7 +451,12 @@ pub struct MiniGrafDb {
     /// Every write transaction begun on this handle, rolled back by
     /// `close()` (minigraf#824).
     transactions: Arc<TxRegistry>,
+    cursors: Rc<CursorRegistry>,
+    logs: RefCell<Vec<RcWeak<LogSlot>>>,
 }
+
+type CursorRegistry = RefCell<Vec<RcWeak<CursorSlot>>>;
+type LogSlot = RefCell<Option<minigraf::FactLog>>;
 
 /// The write transactions of one handle, by weak reference.
 type TxRegistry = Mutex<Vec<Weak<TxSlot>>>;
@@ -464,6 +470,7 @@ type Registry = Mutex<Vec<Weak<PreparedSlot>>>;
 fn register(
     db: &Arc<Mutex<Option<minigraf::Minigraf>>>,
     registry: &Arc<Registry>,
+    cursors: &Rc<CursorRegistry>,
     query: Arc<minigraf::PreparedQuery>,
     closed: impl FnOnce() -> Error,
 ) -> Result<PreparedQuery> {
@@ -479,6 +486,7 @@ fn register(
         slot,
         db: db.clone(),
         registry: registry.clone(),
+        cursors: cursors.clone(),
     })
 }
 
@@ -496,6 +504,8 @@ impl MiniGrafDb {
             inner: Arc::new(Mutex::new(Some(db))),
             prepared: Arc::default(),
             transactions: Arc::default(),
+            cursors: Rc::default(),
+            logs: RefCell::default(),
         })
     }
 
@@ -508,6 +518,8 @@ impl MiniGrafDb {
             inner: Arc::new(Mutex::new(Some(db))),
             prepared: Arc::default(),
             transactions: Arc::default(),
+            cursors: Rc::default(),
+            logs: RefCell::default(),
         })
     }
 
@@ -524,6 +536,8 @@ impl MiniGrafDb {
             inner: Arc::new(Mutex::new(Some(db))),
             prepared: Arc::default(),
             transactions: Arc::default(),
+            cursors: Rc::default(),
+            logs: RefCell::default(),
         })
     }
 
@@ -531,7 +545,7 @@ impl MiniGrafDb {
     #[napi]
     pub fn query(&self, datalog: String) -> Result<Cursor> {
         let cursor = self.db()?.query(&datalog).map_err(js_err)?;
-        Ok(Cursor::new(cursor))
+        Cursor::new(cursor, &self.inner, &self.cursors)
     }
 
     /// Stream every fact record that `filter` keeps. Checkpoints wait until
@@ -540,7 +554,11 @@ impl MiniGrafDb {
     pub fn fact_log(&self, filter: Option<FactFilter>) -> Result<FactLog> {
         let filter = filter.unwrap_or_default().to_core()?;
         let log = self.db()?.fact_log(&filter).map_err(js_err)?;
-        Ok(FactLog { inner: Some(log) })
+        let inner = Rc::new(RefCell::new(Some(log)));
+        let mut logs = self.logs.borrow_mut();
+        logs.retain(|w| w.strong_count() > 0);
+        logs.push(Rc::downgrade(&inner));
+        Ok(FactLog { inner })
     }
 
     /// Parse and validate a `(query ...)` once, for running many times with
@@ -550,7 +568,7 @@ impl MiniGrafDb {
     #[napi]
     pub fn prepare(&self, datalog: String) -> Result<PreparedQuery> {
         let query = Arc::new(self.db()?.prepare(&datalog).map_err(js_err)?);
-        register(&self.inner, &self.prepared, query, || {
+        register(&self.inner, &self.prepared, &self.cursors, query, || {
             Error::new(Status::GenericFailure, CLOSED_MSG)
         })
     }
@@ -697,7 +715,13 @@ impl MiniGrafDb {
         .map_err(js_err)
     }
 
-    /// Close the database, releasing its file lock immediately.
+    /// Close the database and its prepared queries, cursors and fact logs.
+    /// Later cursor and log batches return `null`. A running cursor batch
+    /// releases its snapshot when it returns; an `execute()` already running
+    /// finishes before the file lock is released.
+    ///
+    /// Inside a write transaction's statement, throws INT-001 without closing
+    /// anything. Otherwise rolls back open transactions (API-018 afterwards).
     ///
     /// Letting a `MiniGrafDb` go out of scope is **not** enough to release the
     /// file. JavaScript has no deterministic destructor: the object merely
@@ -708,14 +732,12 @@ impl MiniGrafDb {
     /// process (two would each cache their own page table and corrupt each
     /// other), so opening the same path again throws until the first handle is
     /// really gone. `close()` is the only way to make that happen on demand.
-    /// Every other binding has the same escape hatch: UniFFI (Python, Java,
-    /// Swift) exposes `destroy()`, and the C API exposes `minigraf_close`.
     ///
     /// Call `checkpoint()` first if you need to know the WAL was compacted;
     /// closing does that too, but cannot report a failure.
     ///
     /// Idempotent — closing an already-closed database is a no-op. Every other
-    /// method throws afterwards.
+    /// database method throws after a successful close.
     ///
     /// ```js
     /// const db = new MiniGrafDb(path)
@@ -731,13 +753,16 @@ impl MiniGrafDb {
             .inner
             .lock()
             .map_err(|_| Error::new(Status::GenericFailure, "mutex poisoned"))?;
-        // An open transaction holds the write lock and the file: roll it
-        // back, and finish it (API-018 from then on).
-        let transactions = std::mem::take(&mut *self.transactions.lock().map_err(|_| poisoned())?);
-        for slot in transactions.iter().filter_map(Weak::upgrade) {
-            if let Ok(mut tx) = slot.lock()
-                && let Some(tx) = tx.take()
-            {
+        let mut registry = self.transactions.lock().map_err(|_| poisoned())?;
+        let transactions: Vec<_> = registry.iter().filter_map(Weak::upgrade).collect();
+        // Refuse reentry before releasing anything, including the weak lists.
+        let mut locked = transactions
+            .iter()
+            .map(|slot| lock_tx(slot))
+            .collect::<Result<Vec<_>>>()?;
+        registry.clear();
+        for tx in &mut locked {
+            if let Some(tx) = tx.take() {
                 tx.rollback();
             }
         }
@@ -748,6 +773,12 @@ impl MiniGrafDb {
             if let Ok(mut q) = slot.lock() {
                 *q = None;
             }
+        }
+        for slot in self.cursors.take().iter().filter_map(RcWeak::upgrade) {
+            slot.close();
+        }
+        for slot in self.logs.take().iter().filter_map(RcWeak::upgrade) {
+            slot.borrow_mut().take();
         }
         // Dropping the last Minigraf clone runs its Drop impl: a best-effort
         // checkpoint, then release of the sidecar `.graph.lock`.
@@ -948,7 +979,7 @@ impl WriteTransaction {
     /// `MiniGrafDb.execute` returns for the same core result.
     #[napi]
     pub fn execute(&self, datalog: String) -> Result<String> {
-        let mut guard = self.lock()?;
+        let mut guard = lock_tx(&self.slot)?;
         let tx = guard.as_mut().ok_or_else(tx_finished)?;
         Ok(query_result_to_json(tx.execute(&datalog).map_err(js_err)?))
     }
@@ -985,14 +1016,14 @@ impl WriteTransaction {
     /// rolls the transaction back; either way it is finished.
     #[napi]
     pub fn commit(&self) -> Result<()> {
-        let tx = self.lock()?.take().ok_or_else(tx_finished)?;
+        let tx = lock_tx(&self.slot)?.take().ok_or_else(tx_finished)?;
         tx.commit().map_err(js_err)
     }
 
     /// Discard every staged change. Does nothing on a finished transaction.
     #[napi]
     pub fn rollback(&self) -> Result<()> {
-        if let Some(tx) = self.lock()?.take() {
+        if let Some(tx) = lock_tx(&self.slot)?.take() {
             tx.rollback();
         }
         Ok(())
@@ -1012,7 +1043,7 @@ impl WriteTransaction {
         &self,
         arguments: impl FnOnce() -> Result<(String, f64, f64)>,
     ) -> Result<Either<IncomingRefsComplete, IncomingRefsExhausted>> {
-        let mut guard = self.lock()?;
+        let mut guard = lock_tx(&self.slot)?;
         let tx = guard.as_mut().ok_or_else(tx_finished)?;
         let (target, max_links, max_records) = arguments()?;
         let target = parse_uuid(&target, "incoming-reference target")?;
@@ -1022,20 +1053,20 @@ impl WriteTransaction {
         );
         incoming_outcome(tx.incoming_refs(target, limits).map_err(js_err)?)
     }
+}
 
-    /// The slot. Only the JavaScript thread calls in, so a slot already held
-    /// means a user function called the transaction from inside one of its
-    /// own statements, which would deadlock: refuse it instead.
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<minigraf::OwnedWriteTransaction>>> {
-        match self.slot.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(std::sync::TryLockError::WouldBlock) => Err(Error::new(
-                Status::GenericFailure,
-                "[INT-001] a write transaction is already in progress on this thread; \
-                 a user function cannot call the transaction it runs in",
-            )),
-            Err(std::sync::TryLockError::Poisoned(_)) => Err(poisoned()),
-        }
+// Only the JavaScript thread calls in; a held slot means callback reentry.
+fn lock_tx(
+    slot: &TxSlot,
+) -> Result<std::sync::MutexGuard<'_, Option<minigraf::OwnedWriteTransaction>>> {
+    match slot.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => Err(Error::new(
+            Status::GenericFailure,
+            "[INT-001] a write transaction is already in progress on this thread; \
+             a user function cannot call the transaction it runs in",
+        )),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err(poisoned()),
     }
 }
 
@@ -1068,6 +1099,7 @@ pub struct PreparedQuery {
     /// The handle and its registry, for the queries the setters derive.
     db: Arc<Mutex<Option<minigraf::Minigraf>>>,
     registry: Arc<Registry>,
+    cursors: Rc<CursorRegistry>,
 }
 
 #[napi]
@@ -1102,7 +1134,7 @@ impl PreparedQuery {
     ) -> Result<Cursor> {
         let binds = read_bindings(&env, bindings)?;
         let cursor = self.with_query(|q| q.query(&as_slice(&binds)))?;
-        Ok(Cursor::new(cursor))
+        Cursor::new(cursor, &self.db, &self.cursors)
     }
 
     /// A new prepared query that may derive at most `n` facts; this one is
@@ -1143,9 +1175,13 @@ impl PreparedQuery {
         set: impl FnOnce(minigraf::PreparedQuery) -> minigraf::PreparedQuery,
     ) -> Result<PreparedQuery> {
         let q = self.with_query(|q| Ok(q.clone()))?;
-        register(&self.db, &self.registry, Arc::new(set(q)), || {
-            js_err(MinigrafError::closed("database"))
-        })
+        register(
+            &self.db,
+            &self.registry,
+            &self.cursors,
+            Arc::new(set(q)),
+            || js_err(MinigrafError::closed("database")),
+        )
     }
 
     fn with_query<T>(
@@ -1373,6 +1409,10 @@ fn typed_value(
 #[napi]
 pub struct Cursor {
     vars: Vec<String>,
+    slot: Rc<CursorSlot>,
+}
+
+struct CursorSlot {
     /// `None` after `close()` or the end. Borrowed while a batch is read,
     /// which may call a user function that reads this cursor again.
     inner: RefCell<Option<minigraf::Cursor>>,
@@ -1381,11 +1421,33 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    fn new(cursor: minigraf::Cursor) -> Self {
-        Cursor {
-            vars: cursor.vars().to_vec(),
+    fn new(
+        cursor: minigraf::Cursor,
+        db: &Mutex<Option<minigraf::Minigraf>>,
+        registry: &CursorRegistry,
+    ) -> Result<Self> {
+        let guard = db.lock().map_err(|_| poisoned())?;
+        if guard.is_none() {
+            return Err(js_err(MinigrafError::closed("database")));
+        }
+        let vars = cursor.vars().to_vec();
+        let slot = Rc::new(CursorSlot {
             inner: RefCell::new(Some(cursor)),
             closed: Cell::new(false),
+        });
+        let mut cursors = registry.borrow_mut();
+        cursors.retain(|w| w.strong_count() > 0);
+        cursors.push(Rc::downgrade(&slot));
+        Ok(Cursor { vars, slot })
+    }
+}
+
+impl CursorSlot {
+    fn close(&self) {
+        self.closed.set(true);
+        // While a batch is read, the read releases it when it returns.
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            *inner = None;
         }
     }
 }
@@ -1400,16 +1462,16 @@ impl Cursor {
 
     /// The next batch of at most `maxRows` rows (0 counts as 1), as a JSON
     /// array of rows encoded like `execute()`'s `results`; `null` at the end
-    /// or after `close()`. A batch is never empty.
+    /// or after the cursor or its database is closed. A batch is never empty.
     ///
     /// A user function that calls `nextBatch()` on the cursor reading the
     /// batch it is called for fails its call.
     #[napi]
     pub fn next_batch(&self, max_rows: u32) -> Result<Option<String>> {
-        if self.closed.get() {
+        if self.slot.closed.get() {
             return Ok(None);
         }
-        let mut inner = self.inner.try_borrow_mut().map_err(|_| {
+        let mut inner = self.slot.inner.try_borrow_mut().map_err(|_| {
             Error::new(
                 Status::GenericFailure,
                 "the cursor is already reading a batch",
@@ -1419,7 +1481,7 @@ impl Cursor {
             return Ok(None);
         };
         let batch = cursor.next_batch(max_rows as usize);
-        if self.closed.get() {
+        if self.slot.closed.get() {
             *inner = None;
             return Ok(None);
         }
@@ -1435,11 +1497,7 @@ impl Cursor {
     /// Release the cursor. Later `nextBatch()` calls return `null`.
     #[napi]
     pub fn close(&self) {
-        self.closed.set(true);
-        // While a batch is read, the read releases it when it returns.
-        if let Ok(mut inner) = self.inner.try_borrow_mut() {
-            *inner = None;
-        }
+        self.slot.close();
     }
 }
 
@@ -1449,27 +1507,27 @@ impl Cursor {
 /// Iterable over records.
 #[napi]
 pub struct FactLog {
-    /// `None` after `close()` or the end, which releases the database.
-    inner: Option<minigraf::FactLog>,
+    inner: Rc<LogSlot>,
 }
 
 #[napi]
 impl FactLog {
     /// The next batch of at most `maxRecords` records (0 counts as 1); `null`
-    /// at the end or after `close()`. A batch is never empty.
+    /// at the end or after the log or its database is closed. A batch is never empty.
     #[napi]
     pub fn next_batch(&mut self, max_records: u32) -> Result<Option<Vec<FactRecord>>> {
-        let Some(log) = self.inner.as_mut() else {
+        let mut inner = self.inner.borrow_mut();
+        let Some(log) = inner.as_mut() else {
             return Ok(None);
         };
         match log.next_batch(max_records as usize) {
             Ok(Some(batch)) => Ok(Some(batch.into_iter().map(FactRecord::from).collect())),
             Ok(None) => {
-                self.inner = None;
+                *inner = None;
                 Ok(None)
             }
             Err(e) => {
-                self.inner = None;
+                *inner = None;
                 Err(js_err(e))
             }
         }
@@ -1478,7 +1536,7 @@ impl FactLog {
     /// Stop reading and release the database.
     #[napi]
     pub fn close(&mut self) {
-        self.inner = None;
+        self.inner.borrow_mut().take();
     }
 }
 

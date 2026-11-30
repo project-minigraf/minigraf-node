@@ -8,7 +8,7 @@ export declare class Cursor {
   /**
    * The next batch of at most `maxRows` rows (0 counts as 1), as a JSON
    * array of rows encoded like `execute()`'s `results`; `null` at the end
-   * or after `close()`. A batch is never empty.
+   * or after the cursor or its database is closed. A batch is never empty.
    *
    * A user function that calls `nextBatch()` on the cursor reading the
    * batch it is called for fails its call.
@@ -25,7 +25,7 @@ export declare class Cursor {
 export declare class FactLog {
   /**
    * The next batch of at most `maxRecords` records (0 counts as 1); `null`
-   * at the end or after `close()`. A batch is never empty.
+   * at the end or after the log or its database is closed. A batch is never empty.
    */
   nextBatch(maxRecords: number): Array<FactRecord> | null
   /** Stop reading and release the database. */
@@ -163,7 +163,13 @@ export declare class MiniGrafDb {
    */
   registerAggregate(name: string, aggregate: { init: () => unknown; step: (acc: any, value: FactValue) => unknown; finish: (acc: any, count: number) => boolean | number | bigint | string | null | FactValue }): void
   /**
-   * Close the database, releasing its file lock immediately.
+   * Close the database and its prepared queries, cursors and fact logs.
+   * Later cursor and log batches return `null`. A running cursor batch
+   * releases its snapshot when it returns; an `execute()` already running
+   * finishes before the file lock is released.
+   *
+   * Inside a write transaction's statement, throws INT-001 without closing
+   * anything. Otherwise rolls back open transactions (API-018 afterwards).
    *
    * Letting a `MiniGrafDb` go out of scope is **not** enough to release the
    * file. JavaScript has no deterministic destructor: the object merely
@@ -174,14 +180,12 @@ export declare class MiniGrafDb {
    * process (two would each cache their own page table and corrupt each
    * other), so opening the same path again throws until the first handle is
    * really gone. `close()` is the only way to make that happen on demand.
-   * Every other binding has the same escape hatch: UniFFI (Python, Java,
-   * Swift) exposes `destroy()`, and the C API exposes `minigraf_close`.
    *
    * Call `checkpoint()` first if you need to know the WAL was compacted;
    * closing does that too, but cannot report a failure.
    *
    * Idempotent — closing an already-closed database is a no-op. Every other
-   * method throws afterwards.
+   * database method throws after a successful close.
    *
    * ```js
    * const db = new MiniGrafDb(path)
