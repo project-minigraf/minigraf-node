@@ -97,10 +97,10 @@ def source_line(source):
 
 
 def locked_commands(source, commands):
-    lock = storage.sha256(source / 'Cargo.lock')
+    lock = storage.text_sha256(source / 'Cargo.lock')
     for args in commands:
         command(args, cwd=source)
-        if storage.sha256(source / 'Cargo.lock') != lock:
+        if storage.text_sha256(source / 'Cargo.lock') != lock:
             raise ReleaseError('Cargo.lock changed during locked build')
 
 
@@ -130,9 +130,7 @@ def build_native(source, target):
 
 
 def command(args, cwd=None, capture=False):
-    if sys.platform == 'win32' and args[0] in {'npm', 'npx'}:
-        args = [args[0] + '.cmd', *args[1:]]
-    result = subprocess.run(args, cwd=cwd, text=True, check=True,
+    result = storage.run(args, cwd=cwd, text=True, check=True,
                             stdout=subprocess.PIPE if capture else None)
     return result.stdout.strip() if capture else None
 
@@ -370,7 +368,7 @@ def check_source(source, target, plan=None):
 
 
 def is_ancestor(source, ancestor, descendant):
-    result = subprocess.run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=source)
+    result = storage.run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=source)
     if result.returncode not in (0, 1):
         raise ReleaseError(f'git ancestry check failed for {ancestor} in {descendant}')
     return result.returncode == 0
@@ -402,14 +400,14 @@ def prepare(plan, source, transport):
         command(['git', 'config', 'user.name', 'github-actions[bot]'], cwd=source)
         command(['git', 'config', 'user.email', 'github-actions[bot]@users.noreply.github.com'], cwd=source)
         command(['git', 'add', 'Cargo.toml', 'Cargo.lock', 'package.json', 'packages', 'README.md'], cwd=source)
-        diff = subprocess.run(['git', 'diff', '--cached', '--quiet'], cwd=source)
+        diff = storage.run(['git', 'diff', '--cached', '--quiet'], cwd=source)
         if diff.returncode == 1:
             command(['git', 'commit', '-m', f"chore: release {plan['tag']}"], cwd=source)
         elif diff.returncode != 0:
             raise ReleaseError('git diff failed before release preparation')
         plan['prepared_sha'] = command(['git', 'rev-parse', 'HEAD'], cwd=source, capture=True)
         command(['git', 'bundle', 'create', str((transport / 'source.bundle').resolve()), 'HEAD'], cwd=source)
-    plan['lock_digest'] = storage.sha256(source / 'Cargo.lock')
+    plan['lock_digest'] = storage.text_sha256(source / 'Cargo.lock')
     storage.write_json(transport / 'plan.json', plan)
     return plan
 
@@ -460,7 +458,7 @@ def materialize(source, prepared):
     command(['git', 'fetch', str((prepared / 'source.bundle').resolve()), 'HEAD'], cwd=source)
     command(['git', 'checkout', '--detach', plan['prepared_sha']], cwd=source)
     if (command(['git', 'rev-parse', 'HEAD'], cwd=source, capture=True) != plan['prepared_sha']
-            or storage.sha256(source / 'Cargo.lock') != plan['lock_digest']):
+            or storage.text_sha256(source / 'Cargo.lock') != plan['lock_digest']):
         raise ReleaseError('prepared commit or Cargo.lock does not match release plan')
 
 
@@ -501,7 +499,7 @@ def guard_build(args, plan):
         if dependency is not None and current != dependency:
             raise ReleaseError(f'minigraf: differing provenance for {target}')
         dependency = current
-    if plan and (dependency != plan['dependency'] or storage.sha256(args.source / 'Cargo.lock') != plan['lock_digest']):
+    if plan and (dependency != plan['dependency'] or storage.text_sha256(args.source / 'Cargo.lock') != plan['lock_digest']):
         raise ReleaseError('minigraf: build graph or Cargo.lock differs from prepared evidence')
     if os.environ.get('PROVENANCE_FILE'):
         storage.write_json(os.environ['PROVENANCE_FILE'], dict(dependency=dependency,
