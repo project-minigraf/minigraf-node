@@ -226,7 +226,7 @@ db.execute('(query [:find (product ?a) :where [?e :age ?a]])')
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
 back (minigraf#824). First in the release built on core v3.0.0 (core commit
-`b6245cc2c6f75d5493bd0d05673477414990c72f`).
+`38b10383d6c94c1ae39091ef34e75f68d3d8c76f`).
 
 ```js
 const db = new MiniGrafDb('bank.graph')
