@@ -330,10 +330,82 @@ npx napi build --platform --release --no-js
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, commits, tags, builds native `.node` binaries for all
-platforms, and publishes to npm.
+After the branch move, the default branch's `release.yml` handles both source
+lines. A `core-release` dispatch carries only the full core tag: major 3 selects
+`main`, and major 2 selects `v2.x`. The selected branch is also the write target;
+a missing branch fails without a fallback. Manual production recovery must use
+the default branch's workflow definition:
+
+```bash
+gh workflow run release.yml --ref main -f version=v3.0.0-alpha
+```
+
+Accepted versions are `v2.MINOR.PATCH` and `v3.MINOR.PATCH`, optionally suffixed
+with `-alpha`, `-alpha2` through `-alpha9`, `-beta`, `-beta2` through `-beta9`, or
+`-rc1` through `-rc9`. Git tags retain the `v`; Cargo and all five npm packages
+use the unprefixed version. Prerelease preparation stamps the installation
+command above with the exact version; stable preparation restores its usual form.
+
+The workflow converts the core dependency to an exact crates.io requirement,
+preserves its feature settings, and checks the lockfile and resolved feature
+graph before building. The workflow commit supplies the release helpers and
+CI/package/verification definitions; the selected source supplies its tests and
+consumer contracts. The 3.x TypeScript check remains mandatory. Both lines build
+the root package and four platform packages, including the universal macOS
+binary. Both macOS slices are checked for presence; this does not execute tests
+on the other architecture.
+
+Tests and local consumers finish before the selected branch and an annotated,
+immutable release tag are pushed atomically. The tag identifies the tested commit,
+dependency resolution and original tarball digests. Original bytes, the source
+bundle and test evidence are retained as Actions artifacts for **90 days**,
+subject to repository retention policy. Do not delete a tag to recover: repeat
+the same dispatch. A retry authenticates the original workflow run and evidence,
+checks that the tagged commit still belongs to its source branch, checks existing
+npm integrity digests, and uploads only missing original tarballs. Expired or
+missing evidence, legacy tags without evidence, and conflicting bytes fail
+closed. Every successful reconciliation, including one with no uploads, ends
+with exact-version registry consumers on all four platforms. Production failures
+after publication starts are reported with `release-broken`.
+
+All five packages share one channel decision made from fresh registry state
+inside a repository-wide publication critical section. Prereleases use `next`;
+stable releases use `latest` unless any package's `latest` is on a higher major.
+In that case all five packages use `maintenance-v<major>` (for example,
+`maintenance-v2`). An already newer channel is preserved. A missing older package
+is published with the explicit holding tag `release-<version>` (for example,
+`release-3.0.0-alpha`) without moving its channel. Holding tags are retained.
+Retries repair missing channels even when
+every tarball is already present, and the summary records channel disagreement.
+Publication uses npm 11.21.3 with OIDC. Each package's trusted publisher must
+authorize `release.yml` for direct publishing and enable **Allow npm dist-tag**;
+permission to publish alone does not authorize tag repair. A failed repair stops
+the run with the package, tag and required permission in the error. These settings
+and an authenticated repair require verification in a hosted production run;
+public registry reads cannot establish write permission.
+See [npm's trusted publishing requirements](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing).
+The maintenance and holding tags avoid npm's rejection of SemVer ranges such as
+`v2`; see [npm's tag restrictions](https://docs.npmjs.com/cli/v11/commands/npm-dist-tag/).
+
+Runs for the same tag are serialized. Different versions can build concurrently,
+but their entire npm reconciliation jobs share one concurrency group. GitHub's
+default concurrency queue retains one pending job: another arrival can cancel
+that pending job without cancelling the running publisher. A cancelled run is
+incomplete and must be retried with its original tag; cancellation is not evidence
+of publication or successful verification.
+
+Before the move, manually dispatch a rehearsal from the proposed workflow ref
+with `rehearsal=true`, `version=v3.0.0-alpha`, `source_alias=v3`, and `candidate`
+set to the exact 40-character core SHA. For the maintenance rehearsal use
+`version=v2.0.12`, `source_alias=main`, and no candidate. After the move omit
+aliases. A repository dispatch can never enable rehearsal. The 3.x candidate's
+actual Cargo version is recorded separately from the alpha package label;
+2.x resolves the published registry crate. Rehearsals always prepare from the
+source head and run the same build and local-consumer path. Prepared commits
+travel in a Git bundle: no remote temporary branch is needed. The summary records
+workflow/source/prepared commits, routing, dependency provenance, artifact hashes
+and consumer results. Protected refs, tags, registries, channels, releases and
+issues remain untouched; pushed/deleted ref lists are empty.
 
 ## License
 

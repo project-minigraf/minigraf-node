@@ -1,12 +1,5 @@
 name: Package
 
-# Builds the npm tarballs exactly as the release publishes them, stamped with
-# `version`, and uploads them as dist-npm:
-#   minigraf-<version>.tgz                      the root package (loader, types)
-#   minigraf-<triple>-<version>.tgz (4 files)   @minigraf/<triple>, one binary each
-# The macOS binary is the lipo'd universal one the release ships, not the
-# host-arch build `napi build` makes by default.
-
 on:
   workflow_call:
     inputs:
@@ -15,8 +8,22 @@ on:
         type: string
         default: ''
       version:
+        description: npm package version
         required: true
         type: string
+      prepared-artifact:
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Preparation attempt, retained when only failed jobs are retried
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   native:
@@ -45,7 +52,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/node_release.py materialize
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,34 +78,29 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Install npm dependencies
+        working-directory: source
         run: npm install
 
-      - name: Build native addon
-        shell: bash
-        run: |
-          if [ "${{ matrix.target }}" = "universal-apple-darwin" ]; then
-            npx napi build --platform --release --no-js --target aarch64-apple-darwin
-            npx napi build --platform --release --no-js --target x86_64-apple-darwin
-            lipo -create -output minigraf.darwin-universal.node \
-              minigraf.darwin-arm64.node minigraf.darwin-x64.node
-            rm minigraf.darwin-arm64.node minigraf.darwin-x64.node
-            # The x86_64 slice cannot run on an arm64 runner; check it is there.
-            ARCHS=$(lipo -archs minigraf.darwin-universal.node)
-            echo "archs: $ARCHS"
-            [[ " $ARCHS " == *" x86_64 "* && " $ARCHS " == *" arm64 "* ]] \
-              || { echo "::error::universal binary lacks a slice"; exit 1; }
-          else
-            npx napi build --platform --release --no-js --target "${{ matrix.target }}"
-          fi
-          ls -l minigraf.*.node
+      - name: Check the resolved build graph
+        env:
+          RUST_TARGETS: ${{ matrix.rust_targets }}
+          PROVENANCE_FILE: source/provenance-${{ matrix.host }}.json
+        run: python W/.github/node_release.py guard
+      - name: Build native addon with a locked graph
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: python W/.github/node_release.py native
 
       - uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.triple }}
-          path: minigraf.${{ matrix.triple }}.node
+          name: native-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.triple }}
+          path: |
+            source/minigraf.${{ matrix.triple }}.node
+            source/provenance-${{ matrix.host }}.json
+          retention-days: 90
           if-no-files-found: error
 
   pack:
@@ -90,19 +110,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/node_release.py materialize
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
-          path: natives
+          github-token: ${{ github.token }}
+          pattern: native-${{ inputs.artifact-suffix || github.run_attempt }}-*
+          path: source/natives
           merge-multiple: true
 
       - name: Stamp the version and pack
+        working-directory: source
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -112,37 +152,21 @@ jobs:
             cp "natives/minigraf.$triple.node" "$dir"
           done
           mkdir dist
+          cp natives/provenance-*.json dist/
           for dir in packages/@minigraf/*/; do
             npm pack "./${dir%/}" --pack-destination dist
           done
           npm pack --pack-destination dist
           ls -l dist
 
-      - name: Check the tarballs
+      - name: Check the five packages and exact optional dependencies
         env:
           VERSION: ${{ inputs.version }}
-        run: |
-          [ "$(ls dist | wc -l)" -eq 5 ] || { echo "::error::expected 5 tarballs"; exit 1; }
-          for dir in packages/@minigraf/*/; do
-            triple=$(basename "$dir")
-            tar tzf "dist/minigraf-$triple-$VERSION.tgz" | grep -qx "package/minigraf.$triple.node" \
-              || { echo "::error::@minigraf/$triple has no binary"; exit 1; }
-          done
-          # The root package must not ship a binary of its own: the loader
-          # prefers one next to it, which would bypass the platform package.
-          if tar tzf "dist/minigraf-$VERSION.tgz" | grep -q '\.node$'; then
-            echo "::error::the root package contains a .node binary"; exit 1
-          fi
-          # optionalDependencies pin this version (#7).
-          tar xOzf "dist/minigraf-$VERSION.tgz" package/package.json \
-            | node -e "
-              const pkg = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-              const bad = Object.entries(pkg.optionalDependencies).filter(([, v]) => v !== process.env.VERSION);
-              if (bad.length) { console.error('::error::optionalDependencies not at ' + process.env.VERSION, bad); process.exit(1); }
-            "
+        run: python W/.github/node_release.py check-pack --dist source/dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-npm
-          path: dist/*.tgz
+          name: dist-npm-${{ inputs.artifact-suffix || github.run_attempt }}
+          path: source/dist/*
+          retention-days: 90
           if-no-files-found: error

@@ -2,23 +2,51 @@ name: Node.js CI
 
 on:
   push:
-    branches: [main, v3]
+    branches: [main, v2.x, v3]
   pull_request:
-    branches: [main, v3]
+    branches: [main, v2.x, v3]
   workflow_call:
     inputs:
       ref:
-        description: 'Git ref to test (release.yml passes the pinned release tag)'
+        description: Source commit (independent of the workflow commit)
         required: false
         type: string
         default: ''
       version:
-        description: 'Version stamped into the tarballs (release.yml passes the release version)'
+        description: npm package version
         required: false
         type: string
         default: '0.0.0-ci'
+      prepared-artifact:
+        description: Prepared source bundle and release plan
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Preparation attempt, retained when only failed jobs are retried
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
+  release-fixtures:
+    name: Release helper fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s .github/release -v
+      - run: python -m unittest discover -s .github -p test_node_release.py -v
+
   test:
     name: Node.js tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -26,49 +54,50 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
-
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
-          node-version: '20'
-
-      - name: Install npm dependencies
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/node_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - working-directory: source
         run: npm install
+      - name: Verify resolved source before building
+        run: python W/.github/node_release.py guard
+      - name: Build and run the source line's tests
+        env:
+          RUNNER_OS: ${{ runner.os }}
+        run: python W/.github/node_release.py test
 
-      - name: Build native addon
-        run: npx napi build --platform --release --no-js
-
-      # The Rust tests call no Node-API function, so they link without Node;
-      # Linux only, where the test binary may leave napi symbols unresolved.
-      - name: Run Rust tests
-        if: runner.os == 'Linux'
-        run: cargo test
-
-      - name: Run tests
-        run: npm test
-
-      - name: Check TypeScript consumer
-        run: npm run test:types
-
-  # Builds the five npm tarballs as the release publishes them, including the
-  # universal macOS binary.
   package:
     name: Package
     uses: ./.github/workflows/package.yml
     with:
       ref: ${{ inputs.ref }}
       version: ${{ inputs.version || '0.0.0-ci' }}
+      prepared-artifact: ${{ inputs.prepared-artifact || '' }}
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
-  # Installs the root and this platform's tarball into an empty project and
-  # runs the README quick start (ESM) and the consumer contract (CommonJS).
   consumer:
     name: Consumer test (${{ matrix.os }})
     needs: package
@@ -80,17 +109,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v4
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
-          node-version: '20'
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/node_release.py materialize
       - uses: actions/download-artifact@v4
         with:
-          name: dist-npm
-          path: dist-npm
-      - name: Run consumer test
-        shell: bash
-        run: bash consumer-test/run.sh local dist-npm ${{ inputs.version || '0.0.0-ci' }}
+          github-token: ${{ github.token }}
+          name: dist-npm-${{ inputs.artifact-suffix || github.run_attempt }}
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run source line's consumer contract
+        env:
+          VERSION: ${{ inputs.version || '0.0.0-ci' }}
+          LEG: ${{ matrix.os }}
+        run: python W/.github/node_release.py consumer
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.os }}
+          path: receipts/*.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
 
   readme-sync:
     name: README quick start matches the consumer test
@@ -98,5 +157,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-      - run: python3 -I consumer-test/readme_sync.py README.md consumer-test/quickstart.mjs
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/node_release.py materialize
+      - working-directory: source
+        run: python -I consumer-test/readme_sync.py README.md consumer-test/quickstart.mjs
