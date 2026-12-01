@@ -1,0 +1,16 @@
+{
+  "core_url": "https://github.com/project-minigraf/minigraf",
+  "platforms": [
+    "ubuntu-latest",
+    "ubuntu-24.04-arm",
+    "macos-15",
+    "windows-latest"
+  ],
+  "packages": [
+    "@minigraf/linux-x64-gnu",
+    "@minigraf/linux-arm64-gnu",
+    "@minigraf/darwin-universal",
+    "@minigraf/win32-x64-msvc",
+    "minigraf"
+  ]
+}

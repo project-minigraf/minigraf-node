@@ -2,9 +2,9 @@ name: Node.js CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2.x]
   pull_request:
-    branches: [main]
+    branches: [main, v2.x]
   workflow_call:
     inputs:
       ref:
@@ -19,6 +19,21 @@ on:
         default: '0.0.0-ci'
 
 jobs:
+  release-fixtures:
+    name: Release helper fixtures
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s .github/release -v
+      - run: python -m unittest discover -s .github -p 'test_*.py' -v
+
   test:
     name: Node.js tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
