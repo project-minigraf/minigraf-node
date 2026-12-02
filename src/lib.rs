@@ -109,10 +109,9 @@ impl MiniGrafDb {
 
     /// Close the database, releasing its file lock immediately.
     ///
-    /// Letting a `MiniGrafDb` go out of scope is **not** enough to release the
-    /// file. JavaScript has no deterministic destructor: the object merely
-    /// becomes unreachable, and the underlying handle lives until V8 garbage
-    /// collects it — arbitrarily later, or never before the process exits.
+    /// Call `close()` to release the file immediately. Dropping the last
+    /// JavaScript reference to a `MiniGrafDb` does not release the file
+    /// immediately. V8 may collect the object much later or not at all before exit.
     ///
     /// That matters because minigraf permits only one live handle per file per
     /// process (two would each cache their own page table and corrupt each
