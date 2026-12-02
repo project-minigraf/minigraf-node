@@ -143,11 +143,11 @@ export declare class MiniGrafDb {
   /**
    * Register an aggregate under `name`, used in `:find` as `(name ?v)`
    * and as a window function with `:over`. `init()` returns a new
-   * accumulator (one per group or window partition), `step(acc, value)`
-   * returns the accumulator after `value`, and `finish(acc, count)`
-   * returns the result, `count` being the number of values stepped. They
-   * are called as plain functions, with no `this`. The result is a plain
-   * value or a typed form, as a prepared query's bind value.
+   * accumulator for each group or window partition. `step(acc, value)`
+   * returns the updated accumulator. `finish(acc, count)` returns the
+   * result; `count` is the number of values passed to `step`. Minigraf
+   * calls these functions without a `this` value. The result can be a
+   * plain value or the same typed form used for prepared query bindings.
    *
    * ```js
    * db.registerAggregate('product', {
@@ -171,10 +171,9 @@ export declare class MiniGrafDb {
    * Inside a write transaction's statement, throws INT-001 without closing
    * anything. Otherwise rolls back open transactions (API-018 afterwards).
    *
-   * Letting a `MiniGrafDb` go out of scope is **not** enough to release the
-   * file. JavaScript has no deterministic destructor: the object merely
-   * becomes unreachable, and the underlying handle lives until V8 garbage
-   * collects it — arbitrarily later, or never before the process exits.
+   * Call `close()` to release the file immediately. Dropping the last
+   * JavaScript reference to a `MiniGrafDb` does not release the file
+   * immediately. V8 may collect the object much later or not at all before exit.
    *
    * That matters because minigraf permits only one live handle per file per
    * process (two would each cache their own page table and corrupt each
