@@ -1,9 +1,15 @@
 # minigraf (Node.js)
 
-Node.js binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Node.js binding for [Minigraf](https://github.com/project-minigraf/minigraf), an embedded graph database.
+Open an in-memory database or a local file without running a separate server. Use bi-temporal Datalog queries to ask when a fact applied and when the database recorded it.
 
 ## Installation
+
+This branch documents the 3.x API. An unversioned npm install uses npm's
+`latest` tag. If that tag still points to 2.x, use the
+[2.x README](https://github.com/project-minigraf/minigraf-node/blob/v2.x/README.md).
+For a 3.x prerelease, install an exact version listed on
+[the npm package page](https://www.npmjs.com/package/minigraf).
 
 ```bash
 npm install minigraf
@@ -52,10 +58,9 @@ db.close()
 const again = new MiniGrafDb('mydb.graph') // fine: the first handle is gone
 ```
 
-Letting the variable go out of scope is **not** enough. JavaScript has no
-deterministic destructor: the object becomes unreachable, but the underlying
-handle survives until V8 garbage-collects it, which may be arbitrarily later or
-not at all before the process exits. Reopening before then throws
+Call `close()` before reopening the same file. Dropping the last reference does
+not release the handle: V8 may collect the object much later, or not at all
+before the process exits. Reopening before collection throws
 `Database is already open in this process`.
 
 `close()` is idempotent; every other database method throws after it succeeds.
@@ -394,18 +399,21 @@ that pending job without cancelling the running publisher. A cancelled run is
 incomplete and must be retried with its original tag; cancellation is not evidence
 of publication or successful verification.
 
-Before the move, manually dispatch a rehearsal from the proposed workflow ref
-with `rehearsal=true`, `version=v3.0.0-alpha`, `source_alias=v3`, and `candidate`
-set to the exact 40-character core SHA. For the maintenance rehearsal use
-`version=v2.0.12`, `source_alias=main`, and no candidate. After the move omit
-aliases. A repository dispatch can never enable rehearsal. The 3.x candidate's
-actual Cargo version is recorded separately from the alpha package label;
-2.x resolves the published registry crate. Rehearsals always prepare from the
-source head and run the same build and local-consumer path. Prepared commits
-travel in a Git bundle: no remote temporary branch is needed. The summary records
-workflow/source/prepared commits, routing, dependency provenance, artifact hashes
-and consumer results. Protected refs, tags, registries, channels, releases and
-issues remain untouched; pushed/deleted ref lists are empty.
+To rehearse a release, manually run `release.yml` from `main` with
+`rehearsal=true`. Omit `source_alias`:
+
+- For 3.x, use `version=v3.0.0-alpha` and set `candidate` to the exact
+  40-character core commit SHA. The workflow tests `main` and records the core
+  crate version separately from the npm package version.
+- For 2.x, use `version=v2.0.12` (or the 2.x version you want to test) and omit
+  `candidate`. The workflow tests `v2.x` against the published core crate.
+
+A repository dispatch cannot start a rehearsal. Rehearsals build and test the
+selected branch head. A Git bundle carries the prepared commit without pushing
+a temporary branch. The summary records the workflow, source, and prepared
+commits, the selected branch and dependency, artifact hashes, and consumer test
+results. Rehearsals do not change branches, tags, npm packages or dist-tags,
+releases, or issues.
 
 ## License
 
