@@ -1,7 +1,7 @@
 # minigraf (Node.js)
 
-Node.js binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Node.js binding for [Minigraf](https://github.com/project-minigraf/minigraf), an embedded graph database.
+Open an in-memory database or a local file without running a separate server. Use bi-temporal Datalog queries to ask when a fact applied and when the database recorded it.
 
 ## Installation
 
@@ -52,10 +52,9 @@ db.close()
 const again = new MiniGrafDb('mydb.graph') // fine: the first handle is gone
 ```
 
-Letting the variable go out of scope is **not** enough. JavaScript has no
-deterministic destructor: the object becomes unreachable, but the underlying
-handle survives until V8 garbage-collects it, which may be arbitrarily later or
-not at all before the process exits. Reopening before then throws
+Call `close()` before reopening the same file. Dropping the last reference does
+not release the handle: V8 may collect the object much later, or not at all
+before the process exits. Reopening before collection throws
 `Database is already open in this process`.
 
 `close()` is idempotent; every other method throws once it has run. In-memory
@@ -72,10 +71,10 @@ npx napi build --platform --release --no-js
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, commits, tags, builds native `.node` binaries for all
-platforms, and publishes to npm.
+The core release cascade sends a `core-release` event. The Node release
+workflow on `main` selects `v2.x` for 2.x releases. It pins the matching core
+crate, builds and tests the native packages, then commits, tags, and publishes
+the tested packages. See the [release workflow notes on main](https://github.com/project-minigraf/minigraf-node/blob/main/README.md#cascade-release) for retries and rehearsals.
 
 ## License
 
