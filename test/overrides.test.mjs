@@ -98,7 +98,7 @@ test('the log writer takes the new options', () => {
 })
 
 test('each setter derives a new query and leaves the receiver unchanged', () => {
-  // The setters are not gated: every override keyword is refused here.
+  // The setters work even when no overrides in query text are allowed.
   const db = reachDb('setters', { allowOverrides: [] })
   for (const [q, setter, n, code] of [
     [REACH, 'withMaxDerivedFacts', 1, 'INT-020'],

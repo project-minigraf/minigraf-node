@@ -10,8 +10,8 @@ export declare class Cursor {
    * array of rows encoded like `execute()`'s `results`; `null` at the end
    * or after the cursor or its database is closed. A batch is never empty.
    *
-   * A user function that calls `nextBatch()` on the cursor reading the
-   * batch it is called for fails its call.
+   * A callback's `nextBatch()` call fails if it calls the cursor that
+   * invoked it and the cursor is still open.
    */
   nextBatch(maxRows: number): string | null
   /** Release the cursor. Later `nextBatch()` calls return `null`. */
@@ -272,8 +272,9 @@ export declare class WriteTransaction {
    * Discover scalar Refs in the current write view, ignoring valid time.
    * Keywords, strings and refs inside sets are excluded. Both budgets must
    * be finite integer numbers in 0..=Number.MAX_SAFE_INTEGER, also fitting
-   * native usize. Zero is a real cap; there is no unlimited sentinel.
-   * Require complete before staging deletes; retry or abandon on exhausted.
+   * native usize. Zero is a cap; no value disables either limit. Look up references before
+   * staging deletes. Continue only on complete; on exhausted, retry with
+   * higher limits or skip the deletes.
    * Exhaustion does not undo earlier writes. Reentry throws INT-001, then
    * finished/closed throws API-018, before invalid arguments throw API-017.
    */

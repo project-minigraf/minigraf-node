@@ -124,9 +124,9 @@ pub(crate) fn hold(env: &Env, value: sys::napi_value) -> Result<Held> {
     Ok(held)
 }
 
-/// One call into JavaScript: this thread's env and holder, in a handle scope
-/// of its own, so the values a long query creates do not pile up until the
-/// binding method returns.
+/// Each JavaScript callback uses this thread's environment and holder.
+/// Its own handle scope releases temporary values after the call, even
+/// when the query makes many calls.
 struct Scope {
     env: sys::napi_env,
     holder: sys::napi_value,
