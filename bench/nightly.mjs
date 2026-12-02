@@ -3,8 +3,8 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { cases } from './cases.mjs'
 const test = process.argv.includes('--test')
-// Force the built artifact before loading the public JS conversion wrapper.
-// Neither an inherited override nor an installed optional package may win.
+// Load the locally built native module, not an installed platform package or
+// the module named by an inherited NAPI_RS_NATIVE_LIBRARY_PATH.
 process.env.NAPI_RS_NATIVE_LIBRARY_PATH = fileURLToPath(new URL('../minigraf.linux-x64-gnu.node', import.meta.url))
 const require = createRequire(import.meta.url)
 require(process.env.NAPI_RS_NATIVE_LIBRARY_PATH) // Fail immediately if absent.

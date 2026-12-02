@@ -163,8 +163,8 @@ fact records.
 
 `withMaxDerivedFacts(n)`, `withQueryMemoryLimit(bytes)` and `withMaxIterations(n)` each
 return a new `PreparedQuery` with that limit; the one they are called on is unchanged.
-They are application code, so `allowOverrides` does not apply to them, and an allowed
-keyword in the query text still overrides them. `Number.MAX_SAFE_INTEGER` or more means
+`allowOverrides` only restricts overrides written in the query. It does not restrict these
+methods. A permitted override in the query still takes precedence. `Number.MAX_SAFE_INTEGER` or more means
 no limit and a negative value throws `[API-017]`.
 
 ```js
@@ -182,8 +182,8 @@ again; a prepared query used after that throws `[API-018] database is closed`.
 `db.registerAggregate(name, { init, step, finish })` adds an aggregate, used in `:find`
 as `(name ?v)` and as a window function with `:over`: `init()` returns a new
 accumulator (one per group or window partition), `step(acc, value)` returns the
-accumulator after `value`, and `finish(acc, count)` returns the result, `count` being
-the number of values stepped. All are called as plain functions, with no `this`.
+updated accumulator, and `finish(acc, count)` returns the result. `count` is the
+number of values passed to `step`. All are called as plain functions, with no `this`.
 
 ```js
 db.registerPredicate('adult?', (v) => v.type === 'integer' && v.value >= 18n)
@@ -202,10 +202,10 @@ db.execute('(query [:find (product ?a) :where [?e :age ?a]])')
   `'set'` (`value` an array of these). A predicate returns a boolean. An accumulator may
   be any value. `finish` returns a value in any form a prepared query's bindings accept:
   a plain value or a typed `{ type, value }` form.
-- **Errors.** A function that throws fails the query with `[QRY-014]`, carrying the
-  error's `message` (else `String(e)`), and so does a predicate that returns anything
-  but a boolean, or a `finish` whose result is not a value. It is never read as `false`
-  or a missing value. Registration throws a `TypeError` when a function is missing, and
+- **Errors.** A callback exception, a non-boolean predicate result, or an invalid
+  `finish` result stops the query with `[QRY-014]`. An exception uses its `message`
+  if available, otherwise `String(e)`. The query does not treat these failures as
+  `false` or a missing value. Registration throws a `TypeError` when a function is missing, and
   `[INT-040]` when the name is taken (predicates and aggregates have separate names).
 - **Lifecycle.** A query that is already open (a cursor) does not see a function
   registered after it; every query opened afterwards does. The database keeps each
@@ -223,14 +223,13 @@ db.execute('(query [:find (product ?a) :where [?e :age ?a]])')
   `close()`; a cursor reading a batch releases it when the batch returns and returns
   `null`. The file can be reopened once that running call returns. Inside a write
   transaction's statement, `close()` throws `INT-001` and leaves all resources open.
-  A function that calls `nextBatch()` on the cursor whose batch called it fails its
-  call unless the cursor has been closed.
+  A callback's `nextBatch()` call fails if it calls the cursor that invoked it
+  and that cursor is still open. Once closed, the cursor returns `null`.
 
 ## Write transactions
 
-A write transaction stages several `transact`, `retract` and `query` statements, with
-queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). First in the release built on core v3.0.0 (core commit
+Use `transact` and `retract` to stage changes. Queries in the same transaction see
+those changes. Commit to apply them together, or roll back to discard them (minigraf#824). First in the release built on core v3.0.0 (core commit
 `38b10383d6c94c1ae39091ef34e75f68d3d8c76f`).
 
 ```js
@@ -248,9 +247,10 @@ try {
 }
 ```
 
-- `db.beginWrite(options?)`: `{ synchronous?: 'full' | 'normal', chunkFacts?: number }`,
-  an absent option being the database's. `synchronous` is this commit's WAL sync,
-  `chunkFacts` the facts staged before a file database writes the transaction in chunks
+- `db.beginWrite(options?)`: `{ synchronous?: 'full' | 'normal', chunkFacts?: number }`.
+  Omitted options use the database settings. `synchronous` sets the WAL sync mode
+  for this commit. `chunkFacts` sets how many facts a file-backed transaction
+  stages before writing in chunks
   (negative or an unknown `synchronous` is API-017). Read-only databases throw API-014.
 - `tx.execute(datalog)` returns what `db.execute` returns; a staged write returns
   `{"ok":true}`. A statement that throws stages nothing and leaves the transaction open.
@@ -258,13 +258,14 @@ try {
 - `tx.commit()` applies everything as one transaction; a commit that throws rolls back.
   `tx.rollback()` discards it. Either way it is finished (`tx.isOpen` is false):
   `execute`, `incomingRefs` and `commit` then throw API-018, and `rollback` does nothing.
-- Commit is always explicit, and the garbage collector may never free an abandoned
-  transaction, which keeps the write lock: end every one, in a `finally`.
-- There is one JavaScript thread, so while a transaction is open every other call on
-  its database that reads or writes (`execute`, `query`, `factLog`, `prepare`,
-  `checkpoint`, another `beginWrite`, prepared queries) throws INT-001; nothing waits.
-  A user function its statements run gets INT-001 too, also when it calls the
-  transaction itself.
+- Commit or roll back every transaction explicitly. Use `finally` to roll back if
+  it is still open. Garbage collection may never release the write lock held
+  by an abandoned transaction.
+- While a transaction is open, other calls that read or write through its database
+  fail immediately with INT-001. That includes `execute`, `query`, `factLog`,
+  `prepare`, `checkpoint`, another `beginWrite`, and prepared queries. A callback
+  run by the transaction gets the same error if it makes one of those calls or
+  calls its own transaction.
 - `db.close()` rolls back an open transaction and finishes it (API-018 afterwards).
   Called from a user function inside that transaction's running statement, it throws
   INT-001 without closing the database, transaction, prepared queries, cursors or logs.
@@ -274,12 +275,11 @@ try {
 
 ### Incoming references
 
-`tx.incomingRefs(target, maxLinks, maxRecords)` synchronously returns a plain object
-with a TypeScript discriminated union (`IncomingRefs`). `target` is a UUID string.
-Both budgets are required finite integer numbers from `0` through
-`Number.MAX_SAFE_INTEGER` (and must fit native `usize`: at most `4294967295` on a
-32-bit target). `-0` is zero; zero is a real limit. There is no unlimited sentinel,
-including at `Number.MAX_SAFE_INTEGER`, and non-numbers are never coerced.
+`tx.incomingRefs(target, maxLinks, maxRecords)` is synchronous and returns an
+`IncomingRefs` object. Pass a UUID string and both limits as finite integers
+from zero through `Number.MAX_SAFE_INTEGER`. They must fit native `usize`
+(at most `4294967295` on a 32-bit target). Zero is a cap, and `-0` counts as
+zero. No value disables either limit. The method does not coerce non-numbers.
 
 - `{ status: 'complete', links: [{ source, attribute }, ...], recordsExamined }`
   contains every distinct source/attribute pair. Sources are canonical lowercase
@@ -290,15 +290,16 @@ including at `Number.MAX_SAFE_INTEGER`, and non-numbers are never coerced.
   versions, including retractions, superseded versions and lookahead.
   `recordsExamined` never exceeds `maxRecords`.
 
-The lookup reads the current write view, including earlier staged writes and
-retractions. Only stored scalar **Ref** values count: Keywords (even when resolving
+The lookup sees committed data plus earlier writes and retractions staged in this
+transaction. Only stored scalar **Ref** values count: Keywords (even when resolving
 to the same UUID), UUID-looking strings, refs inside sets and derived facts are
 excluded. Valid time is ignored, including future and expired assertions.
 The lookup stages nothing, takes no transaction number and writes no WAL entry.
 
-**Require complete before deleting; retry or abandon on exhausted.** Perform
-discovery before staging deletes. Exhaustion does not undo earlier staged writes;
-complete, exhausted and invalid-argument calls leave the transaction usable.
+Look up references before staging deletions. Delete only if the result is
+`complete`. If it is `exhausted`, retry with higher limits or abandon the
+deletions. Exhaustion does not undo earlier staged writes. Complete, exhausted,
+and invalid-argument calls leave the transaction usable.
 
 ```js
 const tx = db.beginWrite()
@@ -353,35 +354,34 @@ command above with the exact version; stable preparation restores its usual form
 
 The workflow converts the core dependency to an exact crates.io requirement,
 preserves its feature settings, and checks the lockfile and resolved feature
-graph before building. The workflow commit supplies the release helpers and
-CI/package/verification definitions; the selected source supplies its tests and
-consumer contracts. The 3.x TypeScript check remains mandatory. Both lines build
-the root package and four platform packages, including the universal macOS
-binary. Both macOS slices are checked for presence; this does not execute tests
-on the other architecture.
+graph before building. The workflow commit provides the release scripts and the
+CI, packaging and verification definitions. The selected source provides its tests
+and consumer checks. The 3.x TypeScript check is required. Both lines build the root
+package and four platform packages. The workflow checks that the macOS binary
+contains both architectures, but tests only on the runner's architecture.
 
 Tests and local consumers finish before the selected branch and an annotated,
 immutable release tag are pushed atomically. The tag identifies the tested commit,
 dependency resolution and original tarball digests. Original bytes, the source
 bundle and test evidence are retained as Actions artifacts for **90 days**,
 subject to repository retention policy. Do not delete a tag to recover: repeat
-the same dispatch. A retry authenticates the original workflow run and evidence,
-checks that the tagged commit still belongs to its source branch, checks existing
-npm integrity digests, and uploads only missing original tarballs. Expired or
-missing evidence, legacy tags without evidence, and conflicting bytes fail
-closed. Every successful reconciliation, including one with no uploads, ends
-with exact-version registry consumers on all four platforms. Production failures
+the same dispatch. A retry authenticates the original run and evidence,
+checks that the tagged commit still belongs to its source branch, and compares
+npm integrity digests. It uploads only missing original tarballs. The workflow
+stops on expired or missing evidence, legacy tags without evidence, or a
+published tarball that differs. On success, the workflow installs and tests
+the exact version from npm on all four platforms, even if it uploaded nothing. Production failures
 after publication starts are reported with `release-broken`.
 
-All five packages share one channel decision made from fresh registry state
-inside a repository-wide publication critical section. Prereleases use `next`;
+Only one release job can update npm at a time. While it holds that slot, it
+checks npm's current tags and makes one channel decision for all five packages. Prereleases use `next`;
 stable releases use `latest` unless any package's `latest` is on a higher major.
 In that case all five packages use `maintenance-v<major>` (for example,
 `maintenance-v2`). An already newer channel is preserved. A missing older package
 is published with the explicit holding tag `release-<version>` (for example,
 `release-3.0.0-alpha`) without moving its channel. Holding tags are retained.
-Retries repair missing channels even when
-every tarball is already present, and the summary records channel disagreement.
+Retries repair missing tags even when all tarballs are already on npm. The
+summary lists packages whose tags disagree.
 Publication uses npm 11.21.3 with OIDC. Each package's trusted publisher must
 authorize `release.yml` for direct publishing and enable **Allow npm dist-tag**;
 permission to publish alone does not authorize tag repair. A failed repair stops
@@ -392,12 +392,11 @@ See [npm's trusted publishing requirements](https://docs.npmjs.com/trusted-publi
 The maintenance and holding tags avoid npm's rejection of SemVer ranges such as
 `v2`; see [npm's tag restrictions](https://docs.npmjs.com/cli/v11/commands/npm-dist-tag/).
 
-Runs for the same tag are serialized. Different versions can build concurrently,
-but their entire npm reconciliation jobs share one concurrency group. GitHub's
-default concurrency queue retains one pending job: another arrival can cancel
-that pending job without cancelling the running publisher. A cancelled run is
-incomplete and must be retried with its original tag; cancellation is not evidence
-of publication or successful verification.
+Runs for the same tag are serialized. Different versions can build at the same
+time, but their npm publishing and tag repair jobs run one at a time. GitHub
+keeps one pending job. A new arrival can cancel that pending job without
+stopping the one that is running. Retry a cancelled run with its original tag;
+cancellation does not confirm publication or verification.
 
 To rehearse a release, manually run `release.yml` from `main` with
 `rehearsal=true`. Omit `source_alias`:
