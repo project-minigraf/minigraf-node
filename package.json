@@ -1,16 +1,30 @@
 {
   "name": "minigraf",
-  "version": "1.1.1",
+  "version": "3.0.0-alpha",
   "description": "Zero-config, single-file, embedded graph database with bi-temporal Datalog queries",
   "main": "minigraf.js",
   "types": "minigraf.d.ts",
-  "files": ["minigraf.js", "minigraf.d.ts", "index.js", "index.d.ts", "README.md", "LICENSE-APACHE", "LICENSE-MIT"],
+  "files": [
+    "minigraf.js",
+    "minigraf.d.ts",
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/project-minigraf/minigraf-node.git"
   },
-  "keywords": ["graph", "datalog", "bitemporal", "embedded", "database"],
+  "keywords": [
+    "graph",
+    "datalog",
+    "bitemporal",
+    "embedded",
+    "database"
+  ],
   "engines": {
     "node": ">=18"
   },
@@ -34,9 +48,9 @@
     "typescript": "6.0.3"
   },
   "optionalDependencies": {
-    "@minigraf/linux-x64-gnu": "1.0.0",
-    "@minigraf/linux-arm64-gnu": "1.0.0",
-    "@minigraf/darwin-universal": "1.0.0",
-    "@minigraf/win32-x64-msvc": "1.0.0"
+    "@minigraf/linux-x64-gnu": "3.0.0-alpha",
+    "@minigraf/linux-arm64-gnu": "3.0.0-alpha",
+    "@minigraf/darwin-universal": "3.0.0-alpha",
+    "@minigraf/win32-x64-msvc": "3.0.0-alpha"
   }
 }

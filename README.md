@@ -12,7 +12,7 @@ For a 3.x prerelease, install an exact version listed on
 [the npm package page](https://www.npmjs.com/package/minigraf).
 
 ```bash
-npm install minigraf
+npm install minigraf@3.0.0-alpha
 ```
 
 | Platform | Architecture | Support |

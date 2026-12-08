@@ -1,6 +1,6 @@
 {
   "name": "@minigraf/win32-x64-msvc",
-  "version": "0.0.0",
+  "version": "3.0.0-alpha",
   "description": "Zero-config, single-file, embedded graph database with bi-temporal Datalog queries (Windows x64 MSVC)",
   "os": [
     "win32"
