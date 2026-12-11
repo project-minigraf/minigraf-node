@@ -228,7 +228,7 @@ db.execute('(query [:find (product ?a) :where [?e :age ?a]])')
 
 ## Write transactions
 
-Use `transact` and `retract` to stage changes. Queries in the same transaction see
+Use `transact`, `retract` and bounded `update` to stage changes. Queries in the same transaction see
 those changes. Commit to apply them together, or roll back to discard them (minigraf#824). First in the release built on core v3.0.0 (core commit
 `38b10383d6c94c1ae39091ef34e75f68d3d8c76f`).
 
@@ -257,7 +257,7 @@ try {
   There are no cursors or prepared queries inside a transaction.
 - `tx.commit()` applies everything as one transaction; a commit that throws rolls back.
   `tx.rollback()` discards it. Either way it is finished (`tx.isOpen` is false):
-  `execute`, `incomingRefs` and `commit` then throw API-018, and `rollback` does nothing.
+  `execute`, `executeWith`, `incomingRefs` and `commit` then throw API-018, and `rollback` does nothing.
 - Commit or roll back every transaction explicitly. Use `finally` to roll back if
   it is still open. Garbage collection may never release the write lock held
   by an abandoned transaction.
@@ -272,6 +272,65 @@ try {
   If the function does not catch it, the statement fails with QRY-014; the transaction
   stays open. Close after the statement returns to roll it back and release resources.
 - Rules registered inside a transaction stay registered after a rollback.
+
+### Bounded updates and typed execution
+
+`tx.executeWith(datalog: string, bindings?: object | null): string` runs a
+query or update using the same plain values and `{ type, value }` forms as
+prepared queries. Omitted, `undefined` or `null` bindings mean no bindings.
+Slot names omit `$`. Results are JSON strings, including `{"ok":true}` for updates.
+Literal updates use `tx.execute`. Updates require an explicit write transaction;
+`db.execute` and `db.prepare` reject them with API-028.
+
+Both `:max-work` and `:max-writes` are required; zero is a real cap. Bind a template
+attribute as a Keyword and budget slots as integers. Nothing is staged on failure;
+earlier statements stay, and the transaction can retry with higher budgets.
+
+```js
+const db = new MiniGrafDb('tasks.graph')
+const tx = db.beginWrite({ chunkFacts: 4 })
+const update = `(update [:where [?e :task/status :draft]
+  :retract [[?e $attr :draft]] :assert [[?e $attr $status]]
+  :max-work $work :max-writes $writes])`
+const bindings = {
+  attr: { type: 'keyword', value: ':task/status' },
+  status: { type: 'keyword', value: ':ready' },
+  work: 1000, writes: 6
+}
+try {
+  tx.execute('(transact [[:a :task/status :draft] [:b :task/status :draft] [:c :task/status :draft]])')
+  for (const [caps, code] of [[{ work: 0 }, 'QRY-016'], [{ writes: 1 }, 'QRY-017']]) {
+    try { tx.executeWith(update, { ...bindings, ...caps }) } catch (error) {
+      if (!error.message.startsWith(`[${code}]`)) throw error
+    }
+  }
+  tx.executeWith(update, bindings) // {"ok":true}
+  const result = tx.executeWith(
+    '(query [:find ?s :where [?e :task/status $status] [?e :task/status ?s] [(keyword? ?s)]])', bindings)
+  console.log(JSON.parse(result).results) // [[':ready'], [':ready'], [':ready']]
+  tx.commit()
+} finally {
+  tx.rollback()
+  db.close()
+}
+const reopened = new MiniGrafDb('tasks.graph') // committed statuses remain :ready
+reopened.close()
+```
+
+Errors retain core codes: PRS-126..129 (update syntax, missing budgets and template
+variables), PRS-115 (negative cap), QRY-016 (work exhausted), QRY-017 (write cap),
+QRY-018 (assert/retract conflict), QRY-019 (UDF in update, never invoked), QRY-020
+(invalid instantiated template), API-022..024 (missing, misplaced or wrong-kind
+bindings), API-025 (override denied), API-019 (invalid time window) and QRY-012
+(query memory limit). Unsupported JS values remain `TypeError`; conversion errors
+retain API-017/API-021. `executeWith` rejects other commands with API-029;
+slots passed to `execute` produce API-010. Reentry is INT-001, then finished/closed
+is API-018, before bindings are converted or Datalog parsed. Queries through
+`executeWith` may use UDFs; those callbacks and binding getters cannot reenter
+the same transaction.
+
+See the [core update reference](https://github.com/project-minigraf/minigraf/blob/main/docs/CONFIGURATION.md#derived-write-budgets)
+and [error reference](https://github.com/project-minigraf/minigraf/blob/main/docs/ERROR_REFERENCE.md).
 
 ### Incoming references
 

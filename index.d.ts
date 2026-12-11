@@ -250,14 +250,15 @@ export declare class PreparedQuery {
 /**
  * A write transaction from `MiniGrafDb.beginWrite`.
  *
- * `execute` runs one statement inside it: a `transact`/`retract` is staged
+ * `execute` runs one statement inside it: a `transact`/`retract`/`update` is staged
  * and returns `{"ok":true}`, a `query` reads the committed facts plus the
  * staged ones, and a `rule` is registered at once (a rollback keeps it). A
  * statement that throws stages nothing and leaves the transaction open.
  * `commit()` applies everything as one transaction; `rollback()` discards it.
  *
  * After a commit (successful or not), a rollback, or the database's
- * `close()`, it is finished: `execute`, `incomingRefs` and `commit` throw API-018, and
+ * `close()`, it is finished: `execute`, `executeWith`, `incomingRefs` and `commit`
+ * throw API-018, and
  * `rollback` does nothing. JavaScript's collector may never free an
  * abandoned one, which keeps the write lock: always end it, in a `finally`.
  */
@@ -267,6 +268,11 @@ export declare class WriteTransaction {
    * `MiniGrafDb.execute` returns for the same core result.
    */
   execute(datalog: string): string
+  /**
+   * Run a query or bounded update with the same bind values as PreparedQuery.execute.
+   * Reentry throws INT-001, then finished/closed throws API-018, before conversion.
+   */
+  executeWith(datalog: string, bindings?: Record<string, boolean | number | bigint | string | null | FactValue | Set<boolean | number | bigint | string | null | FactValue> | { type: 'set'; value: Array<boolean | number | bigint | string | null | FactValue> } | { type: 'entity'; value: string } | { type: 'txCount' | 'timestamp'; value: number | bigint } | { type: 'anyValidTime' }> | null): string
   /**
    * Discover scalar Refs in the current write view, ignoring valid time.
    * Keywords, strings and refs inside sets are excluded. Both budgets must

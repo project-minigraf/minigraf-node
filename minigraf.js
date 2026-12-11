@@ -46,6 +46,19 @@ for (const method of ['execute', 'query']) {
   }
 }
 
+const executeWith = binding.WriteTransaction.prototype.executeWith
+binding.WriteTransaction.prototype.executeWith = function (datalog, b) {
+  // Defer getters and Set conversion until the native transaction guard is held.
+  const deferred = b !== null && typeof b === 'object' && !Array.isArray(b)
+    ? new Proxy(Object.create(null), {
+        ownKeys: () => Object.keys(b),
+        getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
+        get: (_, key) => setForm(Reflect.get(b, key))
+      })
+    : b
+  return executeWith.call(this, datalog, deferred)
+}
+
 // Assigned one by one so that ESM `import { ... }` can see the names.
 module.exports.Cursor = binding.Cursor
 module.exports.FactLog = binding.FactLog
