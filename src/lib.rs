@@ -957,14 +957,15 @@ fn incoming_outcome(
 
 /// A write transaction from `MiniGrafDb.beginWrite`.
 ///
-/// `execute` runs one statement inside it: a `transact`/`retract` is staged
+/// `execute` runs one statement inside it: a `transact`/`retract`/`update` is staged
 /// and returns `{"ok":true}`, a `query` reads the committed facts plus the
 /// staged ones, and a `rule` is registered at once (a rollback keeps it). A
 /// statement that throws stages nothing and leaves the transaction open.
 /// `commit()` applies everything as one transaction; `rollback()` discards it.
 ///
 /// After a commit (successful or not), a rollback, or the database's
-/// `close()`, it is finished: `execute`, `incomingRefs` and `commit` throw API-018, and
+/// `close()`, it is finished: `execute`, `executeWith`, `incomingRefs` and `commit`
+/// throw API-018, and
 /// `rollback` does nothing. JavaScript's collector may never free an
 /// abandoned one, which keeps the write lock: always end it, in a `finally`.
 #[napi]
@@ -981,6 +982,21 @@ impl WriteTransaction {
         let mut guard = lock_tx(&self.slot)?;
         let tx = guard.as_mut().ok_or_else(tx_finished)?;
         Ok(query_result_to_json(tx.execute(&datalog).map_err(js_err)?))
+    }
+
+    /// Run a query or bounded update with the same bind values as PreparedQuery.execute.
+    /// Reentry throws INT-001, then finished/closed throws API-018, before conversion.
+    #[napi]
+    pub fn execute_with(
+        &self,
+        env: Env,
+        datalog: String,
+        #[napi(
+            ts_arg_type = "Record<string, boolean | number | bigint | string | null | FactValue | Set<boolean | number | bigint | string | null | FactValue> | { type: 'set'; value: Array<boolean | number | bigint | string | null | FactValue> } | { type: 'entity'; value: string } | { type: 'txCount' | 'timestamp'; value: number | bigint } | { type: 'anyValidTime' }> | null"
+        )]
+        bindings: Option<Unknown>,
+    ) -> Result<String> {
+        self.execute_with_bindings(&datalog, || read_bindings(&env, bindings))
     }
 
     /// Discover scalar Refs in the current write view, ignoring valid time.
@@ -1037,6 +1053,20 @@ impl WriteTransaction {
 }
 
 impl WriteTransaction {
+    fn execute_with_bindings(
+        &self,
+        datalog: &str,
+        bindings: impl FnOnce() -> Result<Vec<(String, minigraf::BindValue)>>,
+    ) -> Result<String> {
+        let mut guard = lock_tx(&self.slot)?;
+        let tx = guard.as_mut().ok_or_else(tx_finished)?;
+        let binds = bindings()?;
+        Ok(query_result_to_json(
+            tx.execute_with(datalog, &as_slice(&binds))
+                .map_err(js_err)?,
+        ))
+    }
+
     /// Defer JS conversion so reentry and finished take precedence even over
     /// wrong argument types. Rust tests exercise the same guarded core path.
     fn incoming_refs_with(
@@ -1680,3 +1710,6 @@ mod transaction_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod update_tests;

@@ -40,7 +40,7 @@
   },
   "scripts": {
     "build": "napi build --platform --release --no-js",
-    "test": "node --test test/basic.test.mjs test/etl.test.mjs test/prepared.test.mjs test/udf.test.mjs test/overrides.test.mjs test/transactions.test.mjs",
+    "test": "node --test test/basic.test.mjs test/etl.test.mjs test/prepared.test.mjs test/udf.test.mjs test/overrides.test.mjs test/transactions.test.mjs test/update.test.mjs",
     "test:types": "tsc -p test/tsconfig.json"
   },
   "devDependencies": {

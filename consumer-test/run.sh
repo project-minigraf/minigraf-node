@@ -68,7 +68,7 @@ for pkg in minigraf "@minigraf/$TRIPLE"; do
 done
 echo "installed minigraf $VERSION and @minigraf/$TRIPLE $VERSION"
 
-cp "$HERE/quickstart.mjs" "$HERE/contract.cjs" .
+cp "$HERE/quickstart.mjs" "$HERE/contract.cjs" "$HERE/update.cjs" .
 npm install --no-audit --no-fund --save-dev typescript@6.0.3
 cp "$HERE/incoming_refs.ts" .
 ./node_modules/.bin/tsc --strict --noEmit --target ES2020 --module Node16 --moduleResolution Node16 incoming_refs.ts

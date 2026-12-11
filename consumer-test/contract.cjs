@@ -148,3 +148,6 @@ console.log('ok: write transactions commit, roll back and survive reopen')
   assert.throws(() => restored.incomingRefs({}, null, '1'), e => e.message.startsWith('[API-018]'))
   console.log('ok: incoming refs, exhaustion, retry, reentry, reopen and rollback')
 }
+
+require('./update.cjs').updateContract(MiniGrafDb, process.argv[2])
+console.log('ok: bounded updates and typed execution')
