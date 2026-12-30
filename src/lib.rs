@@ -2,7 +2,7 @@ use minigraf::{MinigrafError, QueryResult, Value};
 use napi::bindgen_prelude::*;
 use napi::{JsValue, sys};
 use napi_derive::napi;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak as RcWeak};
 use std::sync::{Arc, Mutex, Weak};
@@ -716,7 +716,8 @@ impl MiniGrafDb {
     }
 
     /// Close the database and its prepared queries, cursors and fact logs.
-    /// Later cursor and log batches return `null`. A running cursor batch
+    /// Later cursor and log batches return `null`, and cursor versions throw
+    /// API-018. A running cursor batch
     /// releases its snapshot when it returns; an `execute()` already running
     /// finishes before the file lock is released.
     ///
@@ -964,9 +965,8 @@ fn incoming_outcome(
 /// `commit()` applies everything as one transaction; `rollback()` discards it.
 ///
 /// After a commit (successful or not), a rollback, or the database's
-/// `close()`, it is finished: `execute`, `executeWith`, `incomingRefs` and `commit`
-/// throw API-018, and
-/// `rollback` does nothing. JavaScript's collector may never free an
+/// `close()`, it is finished: `execute`, `executeWith`, `incomingRefs`, `commit`
+/// and `commitWithVersion` throw API-018, and `rollback` does nothing. JavaScript's collector may never free an
 /// abandoned one, which keeps the write lock: always end it, in a `finally`.
 #[napi]
 pub struct WriteTransaction {
@@ -1028,12 +1028,22 @@ impl WriteTransaction {
         })
     }
 
-    /// Commit every staged change as one transaction. A commit that throws
-    /// rolls the transaction back; either way it is finished.
+    /// Commit the staged changes as one transaction. An error does not mean
+    /// that the changes were rolled back: checkpointing and WAL cleanup can
+    /// fail after the changes are applied. Once this method takes the
+    /// transaction, it finishes it even on error.
     #[napi]
     pub fn commit(&self) -> Result<()> {
-        let tx = lock_tx(&self.slot)?.take().ok_or_else(tx_finished)?;
-        tx.commit().map_err(js_err)
+        self.commit_versioned().map(|_| ())
+    }
+
+    /// `commit()`, returning the transaction number recorded on the committed
+    /// facts, or `null` when there were none. Compare it with a cursor's
+    /// `snapshotVersion()` on the same open database. An error gives no
+    /// number, even if reads already show the facts.
+    #[napi(ts_return_type = "bigint | null")]
+    pub fn commit_with_version(&self) -> Result<Option<BigInt>> {
+        Ok(self.commit_versioned()?.map(BigInt::from))
     }
 
     /// Discard every staged change. Does nothing on a finished transaction.
@@ -1053,6 +1063,11 @@ impl WriteTransaction {
 }
 
 impl WriteTransaction {
+    fn commit_versioned(&self) -> Result<Option<u64>> {
+        let tx = lock_tx(&self.slot)?.take().ok_or_else(tx_finished)?;
+        tx.commit_with_version().map_err(js_err)
+    }
+
     fn execute_with_bindings(
         &self,
         datalog: &str,
@@ -1442,10 +1457,17 @@ pub struct Cursor {
     slot: Rc<CursorSlot>,
 }
 
+enum CursorState {
+    Reading(minigraf::Cursor),
+    /// The end was reached. The core cursor is dropped to release its
+    /// snapshot, so the outcome of its version lookup is kept.
+    Ended(std::result::Result<u64, String>),
+}
+
 struct CursorSlot {
-    /// `None` after `close()` or the end. Borrowed while a batch is read,
-    /// which may call a user function that reads this cursor again.
-    inner: RefCell<Option<minigraf::Cursor>>,
+    /// `None` after `close()`. Borrowed while a batch is read, which may call
+    /// a user function that reads this cursor again.
+    inner: RefCell<Option<CursorState>>,
     /// Set by a `close()` made while a batch is read; the read then drops it.
     closed: Cell<bool>,
 }
@@ -1462,7 +1484,7 @@ impl Cursor {
         }
         let vars = cursor.vars().to_vec();
         let slot = Rc::new(CursorSlot {
-            inner: RefCell::new(Some(cursor)),
+            inner: RefCell::new(Some(CursorState::Reading(cursor))),
             closed: Cell::new(false),
         });
         let mut cursors = registry.borrow_mut();
@@ -1473,6 +1495,15 @@ impl Cursor {
 }
 
 impl CursorSlot {
+    fn state(&self) -> Result<RefMut<'_, Option<CursorState>>> {
+        self.inner.try_borrow_mut().map_err(|_| {
+            Error::new(
+                Status::GenericFailure,
+                "the cursor is already reading a batch",
+            )
+        })
+    }
+
     fn close(&self) {
         self.closed.set(true);
         // While a batch is read, the read releases it when it returns.
@@ -1501,13 +1532,8 @@ impl Cursor {
         if self.slot.closed.get() {
             return Ok(None);
         }
-        let mut inner = self.slot.inner.try_borrow_mut().map_err(|_| {
-            Error::new(
-                Status::GenericFailure,
-                "the cursor is already reading a batch",
-            )
-        })?;
-        let Some(cursor) = inner.as_mut() else {
+        let mut inner = self.slot.state()?;
+        let Some(CursorState::Reading(cursor)) = inner.as_mut() else {
             return Ok(None);
         };
         let batch = cursor.next_batch(max_rows as usize);
@@ -1518,13 +1544,42 @@ impl Cursor {
         match batch.map_err(js_err)? {
             Some(batch) => Ok(Some(rows_to_json(batch.rows()))),
             None => {
-                *inner = None;
+                let version = cursor.snapshot_version().map_err(|e| e.to_string());
+                *inner = Some(CursorState::Ended(version));
                 Ok(None)
             }
         }
     }
 
-    /// Release the cursor. Later `nextBatch()` calls return `null`.
+    /// The newest transaction number recorded in the history this cursor
+    /// reads, or `0n` for an empty history. Filters, later commits and the
+    /// rows read so far do not change it. On one open database, until its
+    /// counter runs out, this is at least the number from
+    /// `commitWithVersion()` exactly when the history includes that commit.
+    ///
+    /// Throws API-018 after the cursor or its database is closed. A failed
+    /// lookup can be retried while rows remain. If the lookup made at the end
+    /// fails, this throws that error from then on.
+    ///
+    /// A callback's `snapshotVersion()` call fails if it calls the cursor
+    /// that invoked it and the cursor is still open.
+    #[napi(ts_return_type = "bigint")]
+    pub fn snapshot_version(&self) -> Result<BigInt> {
+        let closed = || js_err(MinigrafError::closed("cursor"));
+        if self.slot.closed.get() {
+            return Err(closed());
+        }
+        let version = match self.slot.state()?.as_ref().ok_or_else(closed)? {
+            CursorState::Reading(cursor) => cursor.snapshot_version().map_err(js_err)?,
+            CursorState::Ended(version) => version
+                .clone()
+                .map_err(|e| Error::new(Status::GenericFailure, e))?,
+        };
+        Ok(BigInt::from(version))
+    }
+
+    /// Release the cursor. Later `nextBatch()` calls return `null`, and
+    /// `snapshotVersion()` throws API-018.
     #[napi]
     pub fn close(&self) {
         self.slot.close();
@@ -1713,3 +1768,6 @@ mod transaction_tests {
 
 #[cfg(test)]
 mod update_tests;
+
+#[cfg(all(test, unix))]
+mod version_tests;

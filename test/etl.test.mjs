@@ -116,11 +116,14 @@ test('close() in a cursor callback releases its active batch and other streams',
         let calls = 0
         let cursor
         let batchesAfterClose
+        let versionsAfterClose
+        const versionError = (c) => { try { return c.snapshotVersion() } catch (e) { return e.message.slice(0, 9) } }
         db.registerPredicate('close?', () => {
           calls++
           db.close()
           db.close()
           batchesAfterClose = [other.nextBatch(1), log.nextBatch(1), cursor.nextBatch(1)]
+          versionsAfterClose = [versionError(other), versionError(cursor)]
           if (fail) throw new Error('after close')
           return true
         })
@@ -129,6 +132,8 @@ test('close() in a cursor callback releases its active batch and other streams',
         assert.equal(cursor.nextBatch(1), null)
         assert.equal(calls, 1)
         assert.deepEqual(batchesAfterClose, [null, null, null])
+        assert.deepEqual(versionsAfterClose, ['[API-018]', '[API-018]'])
+        assert.equal(versionError(cursor), '[API-018]')
         assert.equal(cursor.nextBatch(1), null)
         assert.deepEqual(cursor.vars(), ['?n'])
         const again = new MiniGrafDb(file)
