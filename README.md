@@ -255,9 +255,11 @@ try {
 - `tx.execute(datalog)` returns what `db.execute` returns; a staged write returns
   `{"ok":true}`. A statement that throws stages nothing and leaves the transaction open.
   There are no cursors or prepared queries inside a transaction.
-- `tx.commit()` applies everything as one transaction; a commit that throws rolls back.
-  `tx.rollback()` discards it. Either way it is finished (`tx.isOpen` is false):
-  `execute`, `executeWith`, `incomingRefs` and `commit` then throw API-018, and `rollback` does nothing.
+- `tx.commit()` applies everything as one transaction. An error does not mean that the
+  changes were rolled back: checkpointing and WAL cleanup can fail after the changes are
+  applied. `tx.rollback()` discards them. After either, the transaction is finished
+  (`tx.isOpen` is false): `execute`, `executeWith`, `incomingRefs`, `commit` and
+  `commitWithVersion` throw API-018, and `rollback` does nothing.
 - Commit or roll back every transaction explicitly. Use `finally` to roll back if
   it is still open. Garbage collection may never release the write lock held
   by an abandoned transaction.
@@ -331,6 +333,37 @@ the same transaction.
 
 See the [core update reference](https://github.com/project-minigraf/minigraf/blob/main/docs/CONFIGURATION.md#derived-write-budgets)
 and [error reference](https://github.com/project-minigraf/minigraf/blob/main/docs/ERROR_REFERENCE.md).
+
+### Read and commit versions
+
+To tell whether a read included a write, compare two transaction numbers from the same
+open database (minigraf#1031, first in the next 3.0.0-line release):
+
+```js
+const tx = db.beginWrite()
+let version
+try {
+  tx.execute('(transact [[:alice :balance 90]])')
+  version = tx.commitWithVersion() // a bigint, or null if there was nothing to record
+} finally {
+  tx.rollback()
+}
+
+const cursor = db.query('(query [:find ?b :where [:alice :balance ?b]])')
+const rows = [...cursor]
+if (version !== null && cursor.snapshotVersion() >= version) {
+  // The history this query read includes the commit, even if a filter hides its facts.
+}
+```
+
+- `cursor.snapshotVersion()` returns the newest transaction number recorded in the
+  history the cursor reads, or `0n` for an empty history. It also works after the last
+  row. Closing the cursor or its database makes it throw API-018.
+- A failed lookup can be retried while rows remain. If the lookup made at the end of the
+  rows fails, `snapshotVersion()` throws that error from then on; the rows are not affected.
+- An error from `commitWithVersion()` gives no number, even if reads already show the facts.
+- Do not compare numbers across a reopen, between files or after the 64-bit counter runs
+  out, or take one as proof of durability. See [comparison limits](https://github.com/project-minigraf/minigraf/blob/main/docs/DURABILITY.md#read-and-commit-versions).
 
 ### Incoming references
 

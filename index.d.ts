@@ -14,7 +14,25 @@ export declare class Cursor {
    * invoked it and the cursor is still open.
    */
   nextBatch(maxRows: number): string | null
-  /** Release the cursor. Later `nextBatch()` calls return `null`. */
+  /**
+   * The newest transaction number recorded in the history this cursor
+   * reads, or `0n` for an empty history. Filters, later commits and the
+   * rows read so far do not change it. On one open database, until its
+   * counter runs out, this is at least the number from
+   * `commitWithVersion()` exactly when the history includes that commit.
+   *
+   * Throws API-018 after the cursor or its database is closed. A failed
+   * lookup can be retried while rows remain. If the lookup made at the end
+   * fails, this throws that error from then on.
+   *
+   * A callback's `snapshotVersion()` call fails if it calls the cursor
+   * that invoked it and the cursor is still open.
+   */
+  snapshotVersion(): bigint
+  /**
+   * Release the cursor. Later `nextBatch()` calls return `null`, and
+   * `snapshotVersion()` throws API-018.
+   */
   close(): void
 }
 
@@ -164,7 +182,8 @@ export declare class MiniGrafDb {
   registerAggregate(name: string, aggregate: { init: () => unknown; step: (acc: any, value: FactValue) => unknown; finish: (acc: any, count: number) => boolean | number | bigint | string | null | FactValue }): void
   /**
    * Close the database and its prepared queries, cursors and fact logs.
-   * Later cursor and log batches return `null`. A running cursor batch
+   * Later cursor and log batches return `null`, and cursor versions throw
+   * API-018. A running cursor batch
    * releases its snapshot when it returns; an `execute()` already running
    * finishes before the file lock is released.
    *
@@ -257,9 +276,8 @@ export declare class PreparedQuery {
  * `commit()` applies everything as one transaction; `rollback()` discards it.
  *
  * After a commit (successful or not), a rollback, or the database's
- * `close()`, it is finished: `execute`, `executeWith`, `incomingRefs` and `commit`
- * throw API-018, and
- * `rollback` does nothing. JavaScript's collector may never free an
+ * `close()`, it is finished: `execute`, `executeWith`, `incomingRefs`, `commit`
+ * and `commitWithVersion` throw API-018, and `rollback` does nothing. JavaScript's collector may never free an
  * abandoned one, which keeps the write lock: always end it, in a `finally`.
  */
 export declare class WriteTransaction {
@@ -285,10 +303,19 @@ export declare class WriteTransaction {
    */
   incomingRefs(target: string, maxLinks: number, maxRecords: number): IncomingRefsComplete | IncomingRefsExhausted
   /**
-   * Commit every staged change as one transaction. A commit that throws
-   * rolls the transaction back; either way it is finished.
+   * Commit the staged changes as one transaction. An error does not mean
+   * that the changes were rolled back: checkpointing and WAL cleanup can
+   * fail after the changes are applied. Once this method takes the
+   * transaction, it finishes it even on error.
    */
   commit(): void
+  /**
+   * `commit()`, returning the transaction number recorded on the committed
+   * facts, or `null` when there were none. Compare it with a cursor's
+   * `snapshotVersion()` on the same open database. An error gives no
+   * number, even if reads already show the facts.
+   */
+  commitWithVersion(): bigint | null
   /** Discard every staged change. Does nothing on a finished transaction. */
   rollback(): void
   /** Whether the transaction is still open. */

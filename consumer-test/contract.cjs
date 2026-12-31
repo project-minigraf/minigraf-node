@@ -151,3 +151,6 @@ console.log('ok: write transactions commit, roll back and survive reopen')
 
 require('./update.cjs').updateContract(MiniGrafDb, process.argv[2])
 console.log('ok: bounded updates and typed execution')
+
+require('./versions.cjs').versionsContract(require('minigraf'), process.argv[2])
+console.log('ok: read and commit versions')
